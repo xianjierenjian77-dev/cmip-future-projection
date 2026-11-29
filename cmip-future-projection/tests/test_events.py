@@ -113,7 +113,7 @@ def test_pipeline_serial_parallel_equivalence():
             assert "events" in plan_stages(cfg, ["events"])
             pipe = Pipeline(cfg)
             pipe.run()
-            assert pipe.events["models_done"] == 3
+            assert pipe._finished["events"]["models_done"] == 3
             assert os.path.isfile(os.path.join(cfg.outdir, "events", "frequency_factors.csv"))
             assert os.path.isfile(os.path.join(cfg.outdir, "events", "future_event_counts.csv"))
             assert os.path.isfile(os.path.join(cfg.outdir, "events", "event_catalog.csv"))
