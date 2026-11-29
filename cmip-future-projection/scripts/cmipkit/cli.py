@@ -17,6 +17,7 @@ TEMPLATES = {
     "precip": "config_precip_qdm.yaml",
     "regional-extremes": "config_regional_extremes.yaml",
     "daily": "config_daily_extremes.yaml",
+    "events": "config_events.yaml",
 }
 
 

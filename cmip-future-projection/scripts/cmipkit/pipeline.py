@@ -32,13 +32,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import xarray as xr
 
-from . import correction, daily as daily_mod, ensemble, extremes, indices, io, plotting
+from . import correction, daily as daily_mod, ensemble, events as events_mod, extremes, indices, io, plotting
 from .config import (Config, ConfigError, resolve_months, write_manifest, write_resolved,
                      plan_stages, quality_requires_values, write_json_atomic)
 
 log = logging.getLogger("cmipkit.pipeline")
 
-STAGES = ("prepare", "correct", "ensemble", "extremes", "daily", "figures", "report")
+STAGES = ("prepare", "correct", "ensemble", "extremes", "daily", "events", "figures", "report")
 
 
 def _setup_logging(outdir: str, verbose: bool = True, *, filename: str = "run.log",
@@ -74,6 +74,7 @@ def _dirs(outdir: str) -> Dict[str, str]:
         "series": os.path.join(outdir, "series"),
         "ensemble": os.path.join(outdir, "ensemble"),
         "extremes": os.path.join(outdir, "extremes"),
+        "events": os.path.join(outdir, "events"),
         "figures": os.path.join(outdir, "figures"),
         "tables": os.path.join(outdir, "tables"),
         "logs": os.path.join(outdir, "logs"),
@@ -216,6 +217,7 @@ class Pipeline:
         self.shapes: Dict[str, List[float]] = {}
         self.kruskal: Dict[str, float] = {}
         self.daily: Dict[str, Any] = {}
+        self.events: Dict[str, Any] = {}
         self._finished: Dict[str, Any] = {}
         self.manifest: Dict[str, Any] = {}
         self.input_inventory: List[Dict[str, Any]] = []
@@ -256,7 +258,7 @@ class Pipeline:
         self.log.info("=== %s | stages: %s ===", self.name, ", ".join(stages))
         actions = {"prepare": self.prepare, "correct": self.correct, "ensemble": self.ensemble_stage,
                    "extremes": self.extremes_stage, "daily": self.daily_stage,
-                   "figures": self.figures, "report": self.write_report}
+                   "events": self.events_stage, "figures": self.figures, "report": self.write_report}
         try:
             self._check_quality()
             for stage in stages:
@@ -312,6 +314,7 @@ class Pipeline:
                               "inputs": list(self.source.actual_inputs.values()) + self.daily_input_inventory,
                               "actual_inputs": list(self.source.actual_inputs.values()) + self.daily_input_inventory,
                               "models_loaded": list(self.series),
+                              "event_frequency": self._finished.get("events"),
                               "model_members": self.source.model_members,
                               "parallel": self.parallel,
                               "quality": {
@@ -506,6 +509,8 @@ class Pipeline:
                 value = None
             elif stage == "daily":
                 value = self._process_daily_model(model, data)
+            elif stage == "events":
+                value = self._process_event_model(model, data)
             else:
                 raise ValueError(f"unsupported parallel stage: {stage}")
             return {"ok": True, "value": value}
@@ -1119,6 +1124,90 @@ class Pipeline:
     # ------------------------------------------------------------------
     # daily-scale extremes (POT/GPD or daily block maxima)
     # ------------------------------------------------------------------
+    def _process_event_model(self, model, context):
+        """Count model events, fit a historical rate ratio and project expected counts."""
+        conf = self.cfg.get_path("events", {}) or {}
+        months = context["months"]
+        hist_years = context["historical"]
+        future_years = context["future"]
+        baseline = context["baseline"]
+        mod_spec = self.cfg.get_path("data.models", {})
+        hist_exp = self.cfg.get_path("data.models.historical_experiment", "historical")
+        input_limit = self.cfg.get_path("runtime.max_input_values", 30000000)
+        index_spec = context["index_spec"]
+        threshold = float(context["threshold"])
+        operator = context["operator"]
+
+        member_spec = dict(mod_spec)
+        if self.source.model_members.get(model):
+            member_spec["members"] = list(self.source.model_members[model])
+        historical_files = io._files_for_grid_source(
+            member_spec, hist_exp, model, io._input_years(hist_years, months))
+        actual_members = {io._member_of(path, model, hist_exp, member_spec) for path in historical_files}
+        actual_members.discard(None)
+        if len(actual_members) > 1:
+            raise ConfigError("event analysis requires one historical member per model")
+        if actual_members:
+            member_spec["members"] = sorted(actual_members)
+            self.source.model_members[model] = sorted(actual_members)
+
+        hist_field = io.load_daily_field(member_spec, hist_years, months, experiment=hist_exp,
+                                         model=model, max_values=input_limit)
+        self._record_daily_inputs(f"events {model}/{hist_exp}", hist_field)
+        hist_dates = np.asarray(hist_field.time.values)
+        hist_values = io.daily_index_series(hist_field, index_spec)
+        del hist_field
+        hist_catalog = events_mod.detect_events(
+            hist_dates, hist_values, threshold, operator=operator, months=months,
+            min_duration_days=context["min_duration_days"],
+            gap_tolerance_days=context["gap_tolerance_days"],
+        )
+        hist_rows = events_mod.seasonal_counts(
+            hist_dates, hist_values, months, range(baseline[0], baseline[1] + 1),
+            hist_catalog, min_coverage=context["min_coverage"],
+        )
+        factor = events_mod.fit_rate_ratio(
+            context["observed_rows"], hist_rows, min_events=context["min_events"],
+            max_factor=context["max_factor"],
+        )
+        summary = {"model": model, **factor}
+
+        catalog_rows = []
+        for event in hist_catalog:
+            if baseline[0] <= int(event["season_year"]) <= baseline[1]:
+                catalog_rows.append({
+                    "dataset": "model_historical", "model": model,
+                    "experiment": hist_exp, "scenario": "historical", **event,
+                    "threshold": threshold, "operator": operator,
+                })
+
+        future_rows = []
+        for scenario in self.cfg.scenario_list():
+            fut_field = io.load_daily_field(member_spec, future_years, months, experiment=scenario,
+                                            model=model, max_values=input_limit)
+            self._record_daily_inputs(f"events {model}/{scenario}", fut_field)
+            fut_dates = np.asarray(fut_field.time.values)
+            fut_values = io.daily_index_series(fut_field, index_spec)
+            del fut_field
+            fut_catalog = events_mod.detect_events(
+                fut_dates, fut_values, threshold, operator=operator, months=months,
+                min_duration_days=context["min_duration_days"],
+                gap_tolerance_days=context["gap_tolerance_days"],
+            )
+            fut_counts = events_mod.seasonal_counts(
+                fut_dates, fut_values, months, range(future_years[0], future_years[1] + 1),
+                fut_catalog, min_coverage=context["min_coverage"],
+            )
+            for row in events_mod.future_expected_counts(fut_counts, factor["factor_applied"]):
+                future_rows.append({"model": model, "scenario": scenario, **row})
+            for event in fut_catalog:
+                catalog_rows.append({
+                    "dataset": "model_future", "model": model,
+                    "experiment": scenario, "scenario": scenario, **event,
+                    "threshold": threshold, "operator": operator,
+                })
+        return {"summary": summary, "future_rows": future_rows, "catalog_rows": catalog_rows}
+
     def _record_daily_inputs(self, label, field):
         filenames = json.loads(field.attrs.get("source_files", "[]"))
         records = []
@@ -1239,6 +1328,121 @@ class Pipeline:
             })
 
         return {"scenarios": scenarios, "rows": rows}
+
+    def events_stage(self) -> None:
+        """Run the generic daily threshold-event frequency correction."""
+        conf = self.cfg.get_path("events", {}) or {}
+        if not conf.get("enabled", False):
+            return
+        months = resolve_months(conf.get("months"))
+        hist_years = self.cfg.period("historical")
+        future_years = self.cfg.period("future")
+        baseline = conf.get("baseline") or self.cfg.period("reference_climate")
+        threshold_conf = conf.get("threshold", {}) or {}
+        threshold_mode = str(threshold_conf.get("mode", "reference_quantile"))
+        operator = str(threshold_conf.get("operator", ">"))
+        index_spec = dict(self.cfg.get_path("index", {}) or {})
+        index_spec["type"] = conf.get("index", "region_mean")
+        input_limit = self.cfg.get_path("runtime.max_input_values", 30000000)
+
+        ref_field = io.load_daily_field(
+            self.cfg.get_path("data.reference", {}), hist_years, months, max_values=input_limit)
+        self._record_daily_inputs("events reference", ref_field)
+        obs_dates = np.asarray(ref_field.time.values)
+        obs_values = io.daily_index_series(ref_field, index_spec)
+        del ref_field
+        obs_season_year = io._season_year(obs_dates, months)
+        baseline_mask = (obs_season_year >= int(baseline[0])) & (obs_season_year <= int(baseline[1]))
+        baseline_values = obs_values[baseline_mask]
+        if not np.isfinite(baseline_values).any():
+            raise ConfigError("event correction baseline has no finite reference daily values")
+        if threshold_mode == "absolute":
+            threshold = float(threshold_conf["value"])
+        else:
+            threshold = float(np.nanquantile(baseline_values, float(threshold_conf.get("quantile", 0.95))))
+        if not np.isfinite(threshold):
+            raise ConfigError("could not determine a finite event threshold from the reference baseline")
+
+        observed_catalog = events_mod.detect_events(
+            obs_dates, obs_values, threshold, operator=operator, months=months,
+            min_duration_days=int(conf.get("min_duration_days", 1)),
+            gap_tolerance_days=int(conf.get("gap_tolerance_days", 0)),
+        )
+        observed_catalog = [event for event in observed_catalog
+                            if baseline[0] <= int(event["season_year"]) <= baseline[1]]
+        observed_rows = events_mod.seasonal_counts(
+            obs_dates, obs_values, months, range(baseline[0], baseline[1] + 1),
+            observed_catalog, min_coverage=float(conf.get("min_coverage", 0.8)),
+        )
+        self.log.info("event frequency correction: threshold %.4f %s %s; baseline %s-%s; months=%s",
+                      threshold, operator, self.cfg.units, baseline[0], baseline[1], months)
+
+        context = {
+            "threshold": threshold, "operator": operator, "months": months,
+            "historical": hist_years, "future": future_years, "baseline": baseline,
+            "min_duration_days": int(conf.get("min_duration_days", 1)),
+            "gap_tolerance_days": int(conf.get("gap_tolerance_days", 0)),
+            "min_coverage": float(conf.get("min_coverage", 0.8)),
+            "min_events": int(conf.get("min_events", 5)),
+            "max_factor": (conf.get("correction", {}) or {}).get("max_factor"),
+            "observed_rows": observed_rows, "index_spec": index_spec,
+        }
+        summaries, future_rows, catalog_rows = [], [], []
+        for event in observed_catalog:
+            catalog_rows.append({
+                "dataset": "observation", "model": "OBS", "experiment": "reference",
+                "scenario": "historical", **event, "threshold": threshold, "operator": operator,
+            })
+        with closing(self._model_outcomes("events", context)) as outcomes:
+            for model, outcome in outcomes:
+                if not outcome["ok"]:
+                    self._failed_input(f"events {model}", self._outcome_exception(outcome))
+                    continue
+                summaries.append(outcome["value"]["summary"])
+                future_rows.extend(outcome["value"]["future_rows"])
+                catalog_rows.extend(outcome["value"]["catalog_rows"])
+        if not summaries:
+            raise ConfigError("event frequency correction produced no valid model rate ratios")
+
+        event_dir = self.dirs["events"]
+        factor_fields = [
+            "model", "observed_event_count", "observed_exposure_seasons",
+            "observed_rate_per_season", "model_event_count", "model_exposure_seasons",
+            "model_rate_per_season", "factor_unbounded", "factor_applied",
+            "factor_ci95_low", "factor_ci95_high", "confidence_level", "factor_capped",
+        ]
+        future_fields = [
+            "model", "scenario", "season_year", "valid_days", "expected_days",
+            "exposure_fraction", "event_count", "raw_rate_per_season", "frequency_factor",
+            "frequency_adjusted_expected_count", "adjusted_rate_per_season",
+        ]
+        count_fields = ["season_year", "valid_days", "expected_days", "exposure_fraction", "event_count"]
+        catalog_fields = [
+            "dataset", "model", "experiment", "scenario", "season_year", "event_id",
+            "start_date", "end_date", "peak_date", "duration_days", "qualifying_days",
+            "extreme_value", "threshold", "operator",
+        ]
+        events_mod.write_csv_atomic(os.path.join(event_dir, "frequency_factors.csv"), summaries, factor_fields)
+        events_mod.write_csv_atomic(os.path.join(event_dir, "future_event_counts.csv"), future_rows, future_fields)
+        events_mod.write_csv_atomic(os.path.join(event_dir, "observed_event_counts.csv"), observed_rows, count_fields)
+        events_mod.write_csv_atomic(os.path.join(event_dir, "event_catalog.csv"), catalog_rows, catalog_fields)
+        self.events = {
+            "threshold": threshold, "threshold_mode": threshold_mode, "operator": operator,
+            "months": months, "baseline": list(baseline),
+            "min_duration_days": int(conf.get("min_duration_days", 1)),
+            "gap_tolerance_days": int(conf.get("gap_tolerance_days", 0)),
+            "min_coverage": float(conf.get("min_coverage", 0.8)),
+            "observed_event_count": int(sum(int(row["event_count"]) for row in observed_rows
+                                            if row["event_count"] is not None)),
+            "models": summaries, "future_rows": len(future_rows),
+        }
+        write_json_atomic(os.path.join(event_dir, "summary.json"), self.events)
+        self._finished["events"] = {
+            "models_done": len(summaries), "threshold": threshold,
+            "method": "rate_ratio", "future_rows": len(future_rows),
+        }
+        self.log.info("event frequency correction: %d/%d models; outputs in %s",
+                      len(summaries), len(self.models), event_dir)
 
     def daily_stage(self) -> None:
         conf = self.cfg.get_path("daily", {}) or {}
@@ -1659,6 +1863,30 @@ class Pipeline:
                 k = self.kruskal
                 lines.append(f"\nKruskal–Wallis on the shape parameter across scenarios: "
                              f"H={_fmt(k.get('H'))}, p={_fmt(k.get('p_value'))}\n")
+
+        if self.events:
+            lines.append("## Event frequency correction\n")
+            lines.append(
+                f"- Event definition: {self.events['operator']} {_fmt(self.events['threshold'])} {cfg.units}; "
+                f"months={self.events['months']}; minimum duration={self.events['min_duration_days']} days; "
+                f"gap tolerance={self.events['gap_tolerance_days']} days."
+            )
+            lines.append(f"- Historical calibration: {self.events['baseline'][0]}-{self.events['baseline'][1]}; "
+                         f"observed events={self.events['observed_event_count']}.")
+            lines.append("- The correction is a model-specific observed/model historical event-rate ratio. "
+                         "Future values are frequency-adjusted expected counts per full season; event dates, "
+                         "daily values and event magnitudes are not modified or synthesized.")
+            lines.append("- The 95% rate-ratio interval uses a conditional Poisson model and assumes independent "
+                         "declustered events; overdispersion and serial dependence require separate assessment.")
+            lines.append("- See events/frequency_factors.csv, events/future_event_counts.csv and "
+                         "events/event_catalog.csv for model-level factors, annual counts and detected episodes.\n")
+            lines.append("| model | observed rate/season | model rate/season | factor applied | 95% Poisson CI |")
+            lines.append("|---|---:|---:|---:|---:|")
+            for item in self.events["models"]:
+                ci = f"{_fmt(item['factor_ci95_low'])} .. {_fmt(item['factor_ci95_high'])}"
+                lines.append(f"| {item['model']} | {_fmt(item['observed_rate_per_season'])} | "
+                             f"{_fmt(item['model_rate_per_season'])} | {_fmt(item['factor_applied'])} | {ci} |")
+            lines.append("")
 
         if self.daily:
             kind = self.daily["kind"].upper()

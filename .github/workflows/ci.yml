@@ -50,6 +50,8 @@ jobs:
         run: python cmip-future-projection/tests/test_parallel.py
       - name: Check daily extremes
         run: python cmip-future-projection/tests/test_daily.py
+      - name: Check generic event frequency correction
+        run: python cmip-future-projection/tests/test_events.py
       - name: Run synthetic end-to-end example
         run: python cmip-future-projection/scripts/run.py selftest
 

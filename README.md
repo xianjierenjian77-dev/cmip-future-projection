@@ -1,8 +1,8 @@
 # CMIP Future Projection
 
-用于 CMIP6/CMIP5 未来情景分析的可复用 skill 与 Python 工具。通过一份 YAML 配置，完成原始数据质量检查、季节或区域指数、可选偏差订正、多模式汇总、结果图表，以及明确选择的日尺度极值分析。
+用于 CMIP6/CMIP5 未来情景分析的可复用 skill 与 Python 工具。通过一份 YAML 配置，完成原始数据质量检查、季节或区域指数、可选偏差订正、多模式汇总、结果图表、日尺度极值分析，以及独立的事件频率订正。
 
-*A reusable skill and configuration-driven Python workflow for CMIP projections, regional indices, explicit bias adjustment, ensemble summaries, and optional daily extremes.*
+*A reusable skill and configuration-driven Python workflow for CMIP projections, regional indices, explicit bias adjustment, ensemble summaries, and optional daily extremes and generic daily event-frequency correction.*
 
 默认不进行偏差订正，也不自动将年度均值送入 GEV 拟合。先明确输入与研究问题，再选择需要的计算分支。这里的“通用”指可配置、可检查、可扩展；不同变量和事件仍需要相应的科学定义。
 
@@ -13,7 +13,7 @@
 | [cmip-future-projection/SKILL.md](cmip-future-projection/SKILL.md) | AI 助手的任务入口、工作流程与能力边界 |
 | [scripts/run.py](cmip-future-projection/scripts/run.py) | 命令行入口 |
 | [scripts/cmipkit/](cmip-future-projection/scripts/cmipkit/) | 数据读取、指数、订正、集合、极值、绘图与流程代码 |
-| [templates/](cmip-future-projection/templates/) | 五类可修改的分析配置 |
+| [templates/](cmip-future-projection/templates/) | 六类可修改的分析配置 |
 | [references/](cmip-future-projection/references/) | 方法、配置、变量配方、绘图及排错说明 |
 | [tests/](cmip-future-projection/tests/) | 合成数据和数值回归检查 |
 | [agents/openai.yaml](cmip-future-projection/agents/openai.yaml) | 支持该格式的助手界面元数据 |
@@ -88,6 +88,7 @@ python cmip-future-projection/scripts/run.py run myrun/config.yaml
 | `precip` | 月尺度降水与 QDM | 输出季节平均率 mm/day；不是把月平均率相加后当总量 |
 | `regional-extremes` | 区域日序列的季节或年度块最大值 | 先每天做空间平均，再取季节最大值并拟合 GEV |
 | `daily` | 日尺度 POT/GPD 极值 | 固定历史参考阈值、按真实日期去簇、按有效观测时长估计事件率 |
+| `events` | 通用日尺度阈值事件频率订正 | 可配置阈值、持续时间、间隔与季节；订正未来期望事件数，不修改原始序列 |
 
 这些是起点，不是必须照用的区域、模式、情景和校正方法。默认配置的 `correction.method` 为 `none`，模板则可能为对应示例明确选择 `mean` 或 QDM。修改方法前，请阅读 [方法说明](cmip-future-projection/references/methods.md)。
 
@@ -142,7 +143,7 @@ runtime:
   worker_threads: 1
 ~~~
 
-`workers` 默认为 `1`，保持串行运行；实际并发进程数不超过发现的模式数。常规网格/年度序列订正与日尺度区域极值分析都按模式分配独立进程，同一模式的历史资料、全部情景和 QDM 应用时间窗保持完整。质量检查、参考资料准备、集合汇总、绘图与最终报告仍由主进程完成。
+`workers` 默认为 `1`，保持串行运行；实际并发进程数不超过发现的模式数。常规网格/年度序列订正、日尺度区域极值和事件频率分析都按模式分配独立进程，同一模式的历史资料、全部情景和 QDM 应用时间窗保持完整。质量检查、参考资料准备、集合汇总、绘图与最终报告仍由主进程完成。
 
 子进程使用 `spawn` 启动，分别记录日志，主进程按原模式顺序汇总结果。`worker_threads` 限制子进程中受支持的 BLAS/OpenMP 数值库线程，需要 `threadpoolctl`；它不是整个进程所有线程的系统硬上限。运行清单记录请求/实际进程数、工作进程 PID 和任务耗时，方便确认执行方式。
 
@@ -152,6 +153,44 @@ runtime:
 
 本版同时修复了未安装 Cartopy 时普通经纬度地图可能显示为空白的问题，并增加实际渲染回归检查。
 
+## 通用事件频率订正（v1.3.1）
+
+新模板可直接生成事件频率分析配置：
+
+~~~bash
+python cmip-future-projection/scripts/run.py init myevents --template events
+python cmip-future-projection/scripts/run.py validate myevents/config.yaml --check-inputs
+python cmip-future-projection/scripts/run.py run myevents/config.yaml --workers 4 --worker-threads 1
+~~~
+
+事件定义由用户显式给出：区域日序列、比较方向、绝对阈值或观测基准期分位数、季节、最短持续时间，以及允许连接的有限非事件日数。缺测值或缺失日期始终打断事件；跨年季节按结束年份归属。观测基准期的阈值固定应用于参考、模式历史期和未来期。
+
+每个模式单独计算历史发生率，并拟合：
+
+~~~text
+lambda_obs   = N_obs / E_obs
+lambda_model = N_model / E_model
+R_model      = lambda_obs / lambda_model
+
+future_expected_count =
+    future_raw_count / future_exposure_fraction * R_model
+~~~
+
+其中 E 是有效季节暴露量（以完整季节为单位）。低于 events.min_coverage 的季节记为缺测，不当作零事件。历史观测或模式事件数不足 events.min_events 时，默认报错而不使用任意平滑值。可选 events.correction.max_factor 限制极端比值；报告同时保留未截断和实际应用的系数。
+
+**这是一种只订正频率的统计输出：**未来结果是完整季节等效的频率订正期望事件数，可以是非整数；它不是新的整数事件清单。程序保留检测到的原始事件日期和强度，不会生成虚构事件、不改变每日值，也不把订正后的期望数量冒充实际发生的事件。95% 区间采用条件 Poisson rate-ratio 区间，依赖独立事件/Poisson 假设；若存在过度离散或年际聚集，应另做块自助法或层级模型敏感性分析。
+
+本版的通用接口首先支持**单变量、单个区域日序列的阈值事件**，例如高温日过程、强降水日过程或低温过程。多变量复合事件、空间格点逐格点事件目录、小时尺度事件、事件形态合成和向日序列插入/删除事件尚未实现，不能将本功能描述为这些能力。
+
+主要产物位于 events/：
+- frequency_factors.csv：逐模式历史观测/模式发生率、订正系数和 Poisson 区间。
+- future_event_counts.csv：逐模式、情景、季节年的原始事件数、暴露比例和频率订正期望数。
+- observed_event_counts.csv：观测基准期逐季节年计数与覆盖率。
+- event_catalog.csv：观测、模式历史及未来期的原始事件目录。
+- summary.json：事件定义、阈值和运行摘要。
+
+详细定义、适用范围与统计假设见[事件频率订正方法](cmip-future-projection/references/event-frequency.md)。
+
 ## 输入与能力范围
 
 | 输入或需求 | 当前支持方式 |
@@ -160,8 +199,9 @@ runtime:
 | 兼容的规则格点 GRIB | 使用 cfgrib/ecCodes；先确认消息分组、单位和时间语义 |
 | 年度 CSV 或 NPZ | 原生 series 流程；CSV 每年一行，NPZ 含 years/values |
 | 每日格点区域极值 | daily 分支；只支持单成员策略，并保持历史—情景成员一致 |
+| 日尺度阈值事件频率 | events 分支；区域日序列、历史率比校准、未来期望事件数 |
 | WorldClim GeoTIFF、曲线或旋转网格、非结构网格 | 需要经验证的输入适配或预处理 |
-| 每日站点 CSV、热浪持续时间、复合事件 | 需要额外的数据适配或事件算法 |
+| 每日站点 CSV、热浪/寒潮持续时间的多变量定义、复合事件 | 需要额外的数据适配或事件算法 |
 | ESGF 下载、守恒重网格、统计降尺度、非平稳极值 | 不作为当前 CLI 已实现的自动功能 |
 
 十二个月的多年气候态不能被当作逐年或逐日样本。插值到更细网格也不会自动获得更细尺度的气候信息。日尺度 anomaly 尚未实现，配置会明确拒绝该选项；series 的异常、标准化和去趋势应在上游采用固定历史参数处理。
@@ -208,6 +248,7 @@ python cmip-future-projection/tests/test_statistical_contracts.py
 python cmip-future-projection/tests/test_workflow.py
 python cmip-future-projection/tests/test_parallel.py
 python cmip-future-projection/tests/test_daily.py
+python cmip-future-projection/tests/test_events.py
 python cmip-future-projection/scripts/run.py selftest
 ~~~
 

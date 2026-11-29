@@ -294,7 +294,66 @@ Return levels below u lie outside the fitted excess model and should be missing.
 Check threshold stability and declustering sensitivity. Thirty peaks or twenty
 years are computational cutoffs, not guarantees of precise hundred-year levels.
 
-## 7. What this skill does not infer
+## 7. Generic event-frequency correction
+
+The optional events stage first reduces each daily grid to one explicitly
+configured regional index. A threshold event is a run of days satisfying the
+chosen comparator (> , >=, <, <=) against one fixed threshold. The threshold
+may be absolute or estimated as a quantile of the observed historical baseline.
+The same threshold is used for the observed reference, each model's historical
+series and its future series.
+
+Qualifying runs may bridge a configured number of finite non-event days.
+Missing values and missing timestamps always break a run. The minimum event
+duration is the inclusive calendar span between its first and last qualifying
+days; the catalogue separately records the number of threshold-qualifying days.
+Cross-year seasons are labeled by their ending year. A season contributes to
+frequency estimation only when its finite daily exposure reaches the configured
+coverage threshold. Eligible partial seasons contribute fractional exposure;
+ineligible seasons are missing, not zero-event seasons.
+
+For the observed baseline and each model m, estimate
+
+~~~text
+lambda_obs = N_obs / E_obs
+lambda_m   = N_m / E_m
+R_m        = lambda_obs / lambda_m
+~~~
+
+where N is the number of independent detected episodes and E is the sum of
+eligible seasonal exposure fractions. Apply the fixed historical factor to a
+future season y:
+
+~~~text
+N_expected,m,y = (N_raw,m,y / exposure_fraction_m,y) * R_m
+~~~
+
+The output is a frequency-adjusted expected count per full season, not a new
+integer event record. It may be fractional. The method does not alter daily
+values, event timestamps or event magnitudes; it does not invent extra event
+dates when R is above one or delete events when R is below one. This separation
+keeps the event-rate adjustment from silently changing the intensity
+distribution, but it also means the method is not a synthetic corrected daily
+series and cannot be passed downstream as one.
+
+The optional factor cap is a user-declared stability limit. Both the uncapped
+and applied factors are retained. A minimum historical event count is required
+in both observations and each model; the implementation does not add
+pseudocounts when a rate is zero or samples are too sparse. The reported 95%
+interval is an exact conditional interval for the ratio of two Poisson rates.
+Its interpretation assumes independent events and Poisson-like counts.
+Overdispersion, interannual clustering, serial dependence, changing event
+definitions and nonstationarity can invalidate that assumption; use a
+block-bootstrap or hierarchical event-rate model when those features matter.
+
+The first adapter supports a single-variable daily regional index and threshold
+episodes. It does not implement multivariate compound-event predicates,
+subdaily events, grid-cell event maps, event morphology generation, or
+occurrence insertion/deletion. Those require separate data adapters and
+scientific definitions.
+
+## 8. What this skill does not infer
+
 
 A successful pipeline run does not establish causality, future forecast skill,
 stationarity, calibrated risk probabilities, physical consistency among separately

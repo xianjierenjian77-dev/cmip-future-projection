@@ -168,44 +168,46 @@ def inspect_config(cfg: Config, *, check_inputs: bool = False,
             except Exception as exc:
                 result["errors"].append(f"{model}/{experiment}: {type(exc).__name__}: {exc}")
 
-    if cfg.get_path("daily.enabled", False):
-        # daily_stage uses its own season and periods.historical for reference,
-        # irrespective of data.reference.years or the annual-context season.
-        daily_months = resolve_months(cfg.get_path("daily.months"))
-        hist_years = cfg.period("historical")
-        daily_files = []
-        for template in ref["paths"]:
-            daily_files.extend(io.expand_paths(template, io._input_years(hist_years, daily_months)))
-        add_daily("daily reference", daily_files, ref, hist_years, daily_months)
-        for model in models:
-            daily_members = primary_members.get(model)
-            historical_identity = {}
-            for experiment in experiments:
-                years = cfg.period("historical" if experiment == hist else "future")
-                try:
-                    selected = dict(spec)
-                    if daily_members:
-                        selected["members"] = daily_members
-                    files = io._files_for_grid_source(selected, experiment, model,
-                                                      io._input_years(years, daily_months))
-                    if experiment == hist:
-                        found_members = {io._member_of(path, model, experiment, spec) for path in files}
-                        found_members.discard(None)
-                        if len(found_members) > 1:
-                            raise ValueError("daily historical files mix multiple members")
-                        if found_members:
-                            daily_members = sorted(found_members)
-                    expected = {"source_id": model, "experiment_id": experiment}
-                    if daily_members:
-                        expected["variant_label"] = daily_members[0]
-                    audit = add_daily(f"daily {model}/{experiment}", files, spec, years, daily_months, expected)
-                    if experiment == hist and not daily_members:
-                        variant = audit["identity"].get("variant_label")
-                        daily_members = [variant] if variant else None
-                    _compare_experiments(audit, historical_identity, "selected", experiment == hist)
-                except Exception as exc:
-                    result["errors"].append(f"daily {model}/{experiment}: {type(exc).__name__}: {exc}")
-
+    for daily_scope in ("daily", "events"):
+        if cfg.get_path(f"{daily_scope}.enabled", False):
+            # Both optional daily branches inspect the raw daily source. Reuse
+            # an identical audit when their season/member selections coincide.
+            daily_months = resolve_months(cfg.get_path(f"{daily_scope}.months"))
+            hist_years = cfg.period("historical")
+            daily_files = []
+            for template in ref["paths"]:
+                daily_files.extend(io.expand_paths(template, io._input_years(hist_years, daily_months)))
+            add_daily(f"{daily_scope} reference", daily_files, ref, hist_years, daily_months)
+            for model in models:
+                daily_members = primary_members.get(model)
+                historical_identity = {}
+                for experiment in experiments:
+                    years = cfg.period("historical" if experiment == hist else "future")
+                    try:
+                        selected = dict(spec)
+                        if daily_members:
+                            selected["members"] = daily_members
+                        files = io._files_for_grid_source(selected, experiment, model,
+                                                          io._input_years(years, daily_months))
+                        if experiment == hist:
+                            found_members = {io._member_of(path, model, experiment, spec) for path in files}
+                            found_members.discard(None)
+                            if len(found_members) > 1:
+                                raise ValueError("daily historical files mix multiple members")
+                            if found_members:
+                                daily_members = sorted(found_members)
+                        expected = {"source_id": model, "experiment_id": experiment}
+                        if daily_members:
+                            expected["variant_label"] = daily_members[0]
+                        audit = add_daily(f"{daily_scope} {model}/{experiment}", files, spec, years,
+                                          daily_months, expected)
+                        if experiment == hist and not daily_members:
+                            variant = audit["identity"].get("variant_label")
+                            daily_members = [variant] if variant else None
+                        _compare_experiments(audit, historical_identity, "selected", experiment == hist)
+                    except Exception as exc:
+                        result["errors"].append(
+                            f"{daily_scope} {model}/{experiment}: {type(exc).__name__}: {exc}")
     discovery_complete = not result["errors"]
     audits = result["quality"]["datasets"]
     for audit in audits:

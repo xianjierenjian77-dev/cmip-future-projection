@@ -2,7 +2,7 @@
 
 Contents: 1. Resolution and CLI; 2. Project and variables; 3. Inputs;
 4. Grid and periods; 5. Indices; 6. Correction; 7. Ensemble; 8. Extremes;
-9. Daily; 10. Plots and runtime; 11. Manifest and saved outputs; 12. Raw input quality.
+9. Daily; 10. Event frequency correction; 11. Plots and runtime; 12. Manifest and saved outputs; 13. Raw input quality.
 
 The code's `DEFAULTS` in `scripts/cmipkit/config.py` is authoritative. Validate a
 configuration before a production run. Defaults are a safe starting point, not
@@ -25,7 +25,7 @@ python /path/to/skill/scripts/run.py run myrun/config.yaml --dry-run
 python /path/to/skill/scripts/run.py run myrun/config.yaml
 ~~~
 
-Template choices: `grid`, `series`, `precip`, `regional-extremes`, `daily`.
+Template choices: `grid`, `series`, `precip`, `regional-extremes`, `daily`, `events`.
 `validate` checks the configuration; `--check-inputs` additionally checks discovery
 and every selected file's header/time axis. `--check-data` includes those checks
 and scans selected raw values in chunks. Both `validate` and `run` accept
@@ -242,7 +242,56 @@ its scenario files. It rejects daily anomaly requests instead of silently
 subtracting an unrelated climatology. Preserve actual timestamps for clustering
 and use a justified completeness/exposure rule.
 
-## 10. Plots and runtime
+## 10. Event frequency correction
+
+The separate events stage is an occurrence-frequency diagnostic for a
+single-variable daily regional index. It is not the daily POT/GPD return-level
+fit, a multivariate compound-event detector, or a correction to the daily field.
+
+| Key below events | Default | Meaning |
+|---|---|---|
+| enabled | false | Enable raw daily regional event-frequency analysis. |
+| months | [6,7,8] | Selected season; wrapping seasons use their ending year. |
+| index | region_mean | region_mean or region_diff, using index.region / index.regions. |
+| baseline | periods.reference_climate | Historical calibration interval; must be inside periods.historical. |
+| threshold.mode | reference_quantile | absolute or reference_quantile. |
+| threshold.value | null | Required finite physical threshold for absolute, in converted input units. |
+| threshold.quantile | 0.95 | Observed-baseline quantile for reference_quantile; fixed for observations, models and future. |
+| threshold.operator | > | >, >=, < or <=. |
+| min_duration_days | 1 | Minimum inclusive calendar span from first to last qualifying day. |
+| gap_tolerance_days | 0 | Maximum finite, non-event daily steps that can be bridged. Missing values or missing timestamps always split events. |
+| min_coverage | 0.8 | Minimum valid-day fraction of the expected season; lower-coverage years are missing, not zero-event years. |
+| min_events | 5 | Minimum eligible events in both the observed baseline and each model baseline. No pseudocount/smoothing is silently applied. |
+| correction.method | rate_ratio | Currently the only supported method: observed/model historical event-rate ratio. |
+| correction.max_factor | null | Optional positive upper cap on the applied ratio; the uncapped factor and its interval are also reported. |
+
+The rate is events divided by exposure in full-season equivalents. For model m:
+
+~~~text
+R_m = (N_obs / E_obs) / (N_model,m / E_model,m)
+N_expected,m,s,y = (N_raw,m,s,y / exposure_fraction,m,s,y) * R_m
+~~~
+
+N_expected is a frequency-adjusted expected count per full season and can be
+fractional. It is not a fabricated integer event count. Daily values, event
+dates and event magnitudes are unchanged. The event catalogue contains only
+detected raw episodes. frequency_factors.csv reports model-specific historical
+rates and a 95% conditional Poisson rate-ratio interval. That interval assumes
+independent events; overdispersion, serial dependence and nonstationarity need
+additional assessment.
+
+This first adapter requires gridded daily reference/model input, bounding boxes,
+member_combine: first, and one regional daily index. It supports threshold
+episodes only. It does not implement multivariate compound events, subdaily
+events, gridded per-cell event products, event-shape synthesis, or inserting
+additional events into a daily time series. daily.enabled and events.enabled
+are independent stages and can be enabled separately.
+
+Outputs are written under events/: frequency_factors.csv,
+future_event_counts.csv, observed_event_counts.csv, event_catalog.csv
+and summary.json.
+
+## 11. Plots and runtime
 
 See `plotting.md` for figure choices and interpretation. Principal controls:
 `plots.figures` (default `[timeseries,maps,kde]`), `dpi` (300), `formats`
@@ -254,7 +303,7 @@ See `plotting.md` for figure choices and interpretation. Principal controls:
 | `plots.timeseries.reference_year` | null | Optional marker; do not invent a join or missing observed value. |
 | `runtime.verbose` | true | Detailed logs. |
 | `runtime.cache` | true | Reuse eligible prepared fields. |
-| `runtime.workers` | 1 | Maximum simultaneous model workers for correction and the daily branch, excluding the coordinator and runtime helper processes. One worker or one selected model keeps serial execution; active workers cannot exceed the number of models. `run --workers N` overrides this value. |
+| `runtime.workers` | 1 | Maximum simultaneous model workers for correction, daily extremes and event-frequency analysis, excluding the coordinator and runtime helper processes. One worker or one selected model keeps serial execution; active workers cannot exceed the number of models. `run --workers N` overrides this value. |
 | `runtime.worker_threads` | 1 | Limit supported BLAS/OpenMP numerical thread pools within each spawned worker. Positive integer; `run --worker-threads N` overrides it. This is separate from the number of model processes and is not a system-wide thread limit. |
 | `runtime.max_input_values` | 30000000 | Guard selected loads before reading: one season-year or a cumulative daily field. Also bounds combined annual fields/cache reads. This is an array-size guard, not a total memory budget. |
 | `runtime.strict` | true | Fail on processing errors instead of quietly losing models. |
@@ -269,7 +318,7 @@ workers does not reserve memory or raise that limit. Changing worker/thread coun
 is an operational change and does not require `--overwrite` by itself.
 
 
-## 11. Manifest and saved outputs
+## 12. Manifest and saved outputs
 
 `manifest.json` distinguishes `preflight_inputs` (candidate files discovered
 before computation) from `actual_inputs` (files consumed by the run). The legacy
@@ -296,7 +345,7 @@ whether values were checked, pass status and summary counts. The Markdown report
 links to the full quality report. Preserve failed/interrupted-run status and logs;
 completed files do not imply that later stages succeeded.
 
-## 12. Raw input quality
+## 13. Raw input quality
 
 | Key below `quality` | Default | Meaning |
 |---|---|---|

@@ -189,6 +189,26 @@ DEFAULTS: Dict[str, Any] = {
         },
         "plots": True,
     },
+    "events": {
+        "enabled": False,
+        "months": [6, 7, 8],
+        "index": "region_mean",
+        "baseline": None,
+        "threshold": {
+            "mode": "reference_quantile",  # absolute | reference_quantile
+            "value": None,
+            "quantile": 0.95,
+            "operator": ">",  # > | >= | < | <=
+        },
+        "min_duration_days": 1,
+        "gap_tolerance_days": 0,
+        "min_coverage": 0.8,
+        "min_events": 5,
+        "correction": {
+            "method": "rate_ratio",
+            "max_factor": None,
+        },
+    },
     "plots": {
         "dpi": 300,
         "formats": ["png"],
@@ -817,6 +837,48 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
         number("daily.extremes.decluster_days", 1, integer=True)
         number("daily.extremes.min_peaks", 3, integer=True)
 
+    # Generic daily event-frequency correction. This is a separate diagnostic
+    # stage: it does not alter daily values or synthesize event timestamps.
+    event_cfg = cfg.get_path("events", {}) or {}
+    if event_cfg.get("enabled"):
+        if kind != "grid" or mkind != "grid":
+            errors.append("events require gridded reference and model inputs with daily source data")
+        if combine != "first":
+            errors.append("events require data.models.member_combine: first; analyze members separately")
+        if event_cfg.get("index") not in ("region_mean", "region_diff"):
+            errors.append("events.index must be region_mean or region_diff")
+        if event_cfg.get("index") == "region_mean" and not cfg.get_path("index.region"):
+            errors.append("index.region is required for events.index: region_mean")
+        if event_cfg.get("index") == "region_diff" and not cfg.get_path("index.regions"):
+            errors.append("index.regions is required for events.index: region_diff")
+        for group in ("reference", "models"):
+            if not cfg.get_path(f"data.{group}.bbox"):
+                errors.append(f"data.{group}.bbox is required for daily event loading")
+        try:
+            resolve_months(event_cfg.get("months"))
+        except (ConfigError, TypeError, ValueError) as exc:
+            errors.append(f"events.months: {exc}")
+        baseline = event_cfg.get("baseline") or cfg.get_path("periods.reference_climate")
+        if year_pair(baseline, "events.baseline"):
+            hist = cfg.get_path("periods.historical")
+            if isinstance(hist, (list, tuple)) and len(hist) == 2 and (baseline[0] < hist[0] or baseline[1] > hist[1]):
+                errors.append("events.baseline must be contained in periods.historical")
+        threshold = event_cfg.get("threshold", {}) or {}
+        if threshold.get("mode") not in ("absolute", "reference_quantile"):
+            errors.append("events.threshold.mode must be absolute or reference_quantile")
+        if threshold.get("operator") not in (">", ">=", "<", "<="):
+            errors.append("events.threshold.operator must be one of >, >=, <, <=")
+        if threshold.get("mode") == "absolute":
+            number("events.threshold.value")
+        number("events.threshold.quantile", 0.000001, 0.999999)
+        number("events.min_duration_days", 1, integer=True)
+        number("events.gap_tolerance_days", 0, integer=True)
+        number("events.min_coverage", 0.01, 1)
+        number("events.min_events", 1, integer=True)
+        if event_cfg.get("correction", {}).get("method", "rate_ratio") != "rate_ratio":
+            errors.append("events.correction.method currently supports only rate_ratio")
+        number("events.correction.max_factor", 0.000001, nullable=True)
+
     # Raw-input quality checks. Value thresholds are explicit scientific choices,
     # not universal temperature/precipitation defaults.
     if cfg.get_path("quality.scan", "headers") not in ("headers", "full"):
@@ -853,7 +915,7 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
     number("runtime.max_input_values", 1, integer=True)
     number("runtime.workers", 1, integer=True)
     number("runtime.worker_threads", 1, integer=True)
-    for key in ("extremes.enabled", "daily.enabled", "daily.plots", "grid.lon_360",
+    for key in ("extremes.enabled", "daily.enabled", "daily.plots", "events.enabled", "grid.lon_360",
                 "index.anomaly", "index.standardize", "index.detrend", "index.remove_zonal_mean",
                 "correction.trend_correction.enabled"):
         if not isinstance(cfg.get_path(key), bool):
@@ -884,7 +946,7 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
     return errors, warnings
 
 
-PIPELINE_STAGES = ("prepare", "correct", "ensemble", "extremes", "daily", "figures", "report")
+PIPELINE_STAGES = ("prepare", "correct", "ensemble", "extremes", "daily", "events", "figures", "report")
 
 
 def plan_stages(cfg: Config, requested=None) -> List[str]:
@@ -899,7 +961,8 @@ def plan_stages(cfg: Config, requested=None) -> List[str]:
     if "all" in tokens:
         tokens = list(PIPELINE_STAGES)
     enabled = {"extremes": bool(cfg.get_path("extremes.enabled")),
-               "daily": bool(cfg.get_path("daily.enabled"))}
+               "daily": bool(cfg.get_path("daily.enabled")),
+               "events": bool(cfg.get_path("events.enabled"))}
     figs = set(cfg.get_path("plots.figures") or [])
     fig_deps = []
     if figs & {"timeseries", "combined"}:
@@ -911,7 +974,7 @@ def plan_stages(cfg: Config, requested=None) -> List[str]:
     if enabled["daily"] and cfg.get_path("daily.plots", True):
         fig_deps.append("daily")
     dependencies = {"prepare": [], "correct": ["prepare"], "ensemble": ["correct"],
-                    "extremes": ["ensemble"], "daily": ["prepare"],
+                    "extremes": ["ensemble"], "daily": ["prepare"], "events": ["prepare"],
                     "figures": fig_deps,
                     "report": ["ensemble", "figures"] + [s for s, yes in enabled.items() if yes]}
     needed = set()

@@ -1,6 +1,6 @@
 ---
 name: cmip-future-projection
-description: "Prepare, inspect, run, or repair reproducible CMIP6/CMIP5 future-projection analyses using local rectilinear NetCDF/GRIB fields or annual CSV/NPZ series. Use for raw CMIP quality checks, future scenarios, seasonal or regional indices, explicitly chosen bias adjustment, multi-model summaries, multi-core model processing, projection figures, and optional daily POT/GPD or block-maxima analysis. Also use when a user provides an existing CMIP configuration or asks to generalize a projection workflow. 支持原始 CMIP 数据质量检查、多模式多核并行、CMIP6 未来预估、情景比较、偏差订正、区域指数和极值分析；不将年度均值自动视为块极值。"
+description: "Prepare, inspect, run, or repair reproducible CMIP6/CMIP5 future-projection analyses using local rectilinear NetCDF/GRIB fields or annual CSV/NPZ series. Use for raw CMIP quality checks, future scenarios, seasonal or regional indices, explicitly chosen bias adjustment, multi-model summaries, multi-core model processing, projection figures, daily POT/GPD or block-maxima analysis, and generic daily threshold-event frequency correction. Also use when a user provides an existing CMIP configuration or asks to generalize a projection workflow. 支持原始 CMIP 数据质量检查、多模式多核并行、CMIP6 未来预估、情景比较、偏差订正、区域指数、极值分析和事件频率订正；不将年度均值自动视为块极值。"
 ---
 
 # CMIP future projections
@@ -17,6 +17,7 @@ Use the bundled CLI where its supported methods fit. Keep the main task moving; 
 | A new analysis with local fields | Start with the grid template; establish variable, units, calendar, aggregation and index. |
 | Precomputed yearly indices | Use the series template; do not invent gridded observations or apply index preprocessing again. |
 | Daily regional extremes | Use a daily template; reduce each day's field to the requested regional series before fitting POT or block maxima. |
+| Event-count/frequency correction | Use the events template; define a daily regional threshold event, historical rate-ratio calibration and future expected counts. |
 | Only a plan or method review | Review the inputs and assumptions; do not start a full analysis or download an archive. |
 | Data not yet available | Prepare a concrete configuration and list the exact missing data. Discover available paths/sources first; never substitute synthetic data into a scientific result. |
 | A different method or unsupported format | State the boundary, use a documented adapter or an isolated extension, and validate its scientific invariants before relying on it. |
@@ -66,6 +67,7 @@ Choose one starter:
 | precip | Monthly precipitation-rate QDM, with explicit rate units |
 | regional-extremes | Maxima of a regional daily series |
 | daily | Threshold events in a regional daily series using POT/GPD |
+| events | Configurable threshold-event definition and historical event-frequency ratio; reports future expected counts without changing daily values |
 
 Edit the generated config.yaml before running. Relative paths resolve from the configuration file's directory, regardless of the shell's working directory.
 Paths support ~ and environment variables; undefined environment variables are errors.
@@ -96,10 +98,10 @@ python <skill-dir>/scripts/run.py run <run-dir>/config.yaml
 - A changed scientific configuration requires a new project.outdir or explicit --overwrite. Never delete the user's run directory as a routine troubleshooting step.
 - Keep runtime.workers: 1 for serial execution. Set runtime.workers or pass run --workers N to process independent models in spawned processes; keep runtime.worker_threads: 1 initially. Read [parallel.md](references/parallel.md) before sizing concurrency or using the Python API.
 
-Stages are prepare, correct, ensemble, extremes, daily, figures, report.
+Stages are prepare, correct, ensemble, extremes, daily, events, figures, report.
 A request such as --stages figures automatically includes the upstream computations needed by the requested figures.
 This is dependency planning within one run, not a promise to reload all previous products.
-Parallelize whole models, retaining each calibration/application window and member choice. Keep input quality checks, reference preparation and final ensemble/figure/report assembly in the coordinating process.
+Parallelize whole models, retaining each calibration/application window and member choice. The daily and events stages also run independent model tasks in the spawned workers. Keep input quality checks, reference preparation and final ensemble/figure/report assembly in the coordinating process.
 The loader cache is keyed by source-file metadata, preprocessing settings, grid and implementation version. It is not a cryptographic archive checksum.
 Read [quality-control.md](references/quality-control.md) for scan levels, thresholds, report interpretation and memory limits.
 Preserve raw inputs. Do not automatically fill missing dates, interpolate missing values or clip outliers to make checks pass.
@@ -135,7 +137,7 @@ Summing monthly mean rates does not yield a seasonal total; integrate over the a
 
 Fit historical calibration parameters only on the declared baseline.
 QDM additionally estimates a CDF from the supplied application window: record the future window, and do not claim it is a sliding-window implementation.
-Dry-day frequency adjustment is not implemented. A multiplicative ratio with a zero modeled denominator and a nonzero observed quantile requires a different, justified method.
+The events stage provides a separate frequency-only expected-count adjustment for daily regional threshold events; it does not alter precipitation dry/wet-day occurrence in the daily field or synthesize event dates. A multiplicative ratio with a zero modeled denominator and a nonzero observed quantile requires a different, justified method.
 Physical clipping changes moments and tails; examine the result.
 
 Use region_mean, region_mean_anomaly, region_diff, projection_index or precomputed series as supported.
@@ -144,6 +146,21 @@ For series inputs, preprocess anomalies or standardized values upstream and docu
 
 Keep historical and future members matched. Averaging members before correction/extremes changes variability and can suppress extremes.
 Treat observed-trend rescaling as a separately labeled sensitivity experiment.
+
+
+### Generic event-frequency correction
+
+Use the events template for a daily, single-variable regional threshold event. Configure:
+- events.threshold.mode: absolute or reference_quantile; the latter estimates one threshold from the observed historical baseline and holds it fixed across models and future scenarios.
+- events.threshold.operator: >, >=, < or <=.
+- events.months, min_duration_days, and gap_tolerance_days: the event season and run definition. Only finite non-event gaps may be bridged; missing values or missing timestamps split events.
+- events.min_coverage: minimum fraction of expected calendar days required for a season to contribute.
+- events.min_events: minimum eligible historical event count in both observations and each model; insufficient samples fail rather than receiving an arbitrary pseudocount.
+- events.correction.max_factor: optional upper cap on the applied observed/model rate ratio; the uncapped estimate and confidence interval remain recorded.
+
+The historical correction factor is the observed event rate divided by each model's historical event rate, with exposure expressed in full-season equivalents. Apply that fixed factor to each future season's observed event rate to obtain a frequency-adjusted expected count. A partial but eligible season is exposure-normalized; a season below coverage is missing.
+
+This is not an edited daily time series and not a synthetic event catalogue. It preserves the original detected event dates and magnitudes, reports a possibly fractional expected count, and never invents or deletes event records. The first adapter supports a single regional daily index and threshold event. Multivariate compound-event logic, gridded event-by-cell products, subdaily events, event-shape generation and occurrence insertion/deletion are not implemented. The reported 95% interval is a conditional Poisson rate-ratio interval; assess overdispersion, serial dependence and nonstationarity before interpreting it as a calibrated uncertainty interval.
 
 ### Ensembles and extremes
 
