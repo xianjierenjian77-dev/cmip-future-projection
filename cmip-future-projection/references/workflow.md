@@ -107,10 +107,17 @@ such as `{model}`, `{experiment}` and `{member}` are resolved by file discovery.
 | `precip` | `templates/config_precip_qdm.yaml` | Monthly precipitation rate, seasonal average, QDM. |
 | `regional-extremes` | `templates/config_regional_extremes.yaml` | Annual/seasonal maxima of a daily regional temperature series. |
 | `daily` | `templates/config_daily_extremes.yaml` | Daily regional POT/GPD with a fixed historical threshold. |
+| `events` | `templates/config_events.yaml` | Generic daily threshold-event frequency correction on a regional index. |
 
 Input preflight checks every selected header and time axis. Review the reported
-gaps, overlaps, units and source/member/grid identities. Missing requested coverage
-is a warning by default; set `quality.coverage: error` when it must stop the run.
+gaps, overlaps, units and source/member/grid identities. It also checks spatial
+coverage before large arrays are loaded: the requested `index.region` must overlap
+each selected source bbox and the target grid. No overlap is an error; partial
+overlap is a warning by default and becomes an error with
+`quality.coverage: error`. Longitudes are normalized according to
+`grid.lon_360`, including equivalent `0--360`/`-180--180` values and wrapped
+intervals crossing the date line. Missing requested time coverage is a warning by
+default; set `quality.coverage: error` when it must stop the run.
 Use `--check-data` for the selected raw values, including later files and chunks.
 Keep the JSON report: header checks and full value scans have distinct scopes.
 Neither is a test of scientific model skill. If a path is unavailable, complete

@@ -1,12 +1,15 @@
-"""Bounded, ordered process execution with explicit child-process ownership.
+"""Bounded process execution with explicit child-process ownership.
 
 Each spawned process receives initialization data once, and only ``workers``
-results can be waiting for an earlier result.  The caller must exhaust or close
-``ordered_process_map``; closing it also terminates outstanding work.
+results can be waiting for an earlier result in ordered mode. Small metadata
+receipts may instead be returned as completed, refilling idle workers before
+yielding. The caller must exhaust or close either iterator; closing also
+terminates outstanding work.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
+import logging
 import multiprocessing as mp
 from multiprocessing.connection import wait
 import os
@@ -19,6 +22,44 @@ from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 class RemoteWorkerError(RuntimeError):
     """A worker failed, exited unexpectedly, or could not transport a result."""
+
+
+def platform_worker_limit() -> Optional[int]:
+    """Return the scheduler's platform cap, or None when no cap is needed.
+
+    Python 3.11/3.12 on Windows can wait on at most 63 handles after reserving
+    one for SIGINT. This scheduler waits on one pipe per worker and does not
+    include process sentinels in that wait. POSIX has no corresponding cap.
+    """
+    return 63 if os.name == "nt" else None
+
+
+def effective_worker_count(requested: int, task_count: int) -> int:
+    """Apply the available-task and platform limits to a validated request."""
+    limit = platform_worker_limit()
+    return min(requested, task_count) if limit is None else min(requested, task_count, limit)
+
+
+@contextmanager
+def _spawn_thread_environment(worker_threads):
+    """Limit numerical imports in children before their initializer can run.
+
+    Under spawn, unpickling a function can import NumPy before threadpoolctl.
+    Restore the parent's exact environment after process creation.
+    """
+    names = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+             "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS", "BLIS_NUM_THREADS")
+    previous = {name: os.environ.get(name) for name in names}
+    try:
+        for name in names:
+            os.environ[name] = str(worker_threads)
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 @contextmanager
@@ -154,6 +195,36 @@ def ordered_process_map(
 ) -> Iterator[dict]:
     """Yield result/timing records in input order from real spawn workers.
 
+    Bounded lookahead limits retained large model results. For small private
+    artifact receipts use ``unordered_process_map`` to avoid straggler stalls.
+    """
+    yield from _process_map(function, items, workers=workers, worker_threads=worker_threads,
+                            initializer=initializer, initargs=initargs, ordered=True)
+
+
+def unordered_process_map(
+    function: Callable[[Any], Any], items: Iterable[Any], *, workers: int,
+    worker_threads: int = 1, initializer: Optional[Callable[..., None]] = None,
+    initargs: Sequence[Any] = (),
+) -> Iterator[dict]:
+    """Yield small result/timing records as completed, retaining input indexes.
+
+    Each record's ``index`` identifies the original input item. Idle workers
+    receive their next task before a completed result is yielded, so a slow
+    earlier task or consumer-side receipt validation does not stop other work.
+    This mode is intended for small receipts, not large daily result arrays.
+    """
+    yield from _process_map(function, items, workers=workers, worker_threads=worker_threads,
+                            initializer=initializer, initargs=initargs, ordered=False)
+
+
+def _process_map(
+    function: Callable[[Any], Any], items: Iterable[Any], *, workers: int,
+    worker_threads: int, initializer: Optional[Callable[..., None]],
+    initargs: Sequence[Any], ordered: bool,
+) -> Iterator[dict]:
+    """Shared owned-process lifecycle for ordered and completed-result modes.
+
     ``function`` and ``initializer`` must be importable module-level callables;
     use the standard ``if __name__ == '__main__':`` guard in Python programs.
     Worker crashes are detected without waiting forever for a missing result.
@@ -168,7 +239,10 @@ def ordered_process_map(
     if not items:
         return
     context = mp.get_context("spawn")
-    count = min(workers, len(items))
+    count = effective_worker_count(workers, len(items))
+    if count < min(workers, len(items)):
+        logging.getLogger("cmipkit.parallel").warning(
+            "Windows process-wait limit reduces workers from %d to %d", workers, count)
     records = []
     successful = False
     try:
@@ -185,13 +259,25 @@ def ordered_process_map(
             # before assigning Process._popen.  Defer SIGINT across that gap.
             with _complete_start_before_sigint():
                 try:
-                    process.start()
+                    with _spawn_thread_environment(worker_threads):
+                        process.start()
                 finally:
                     child.close()
         by_connection = {r["connection"]: r for r in records}
         pending = {}
         next_submit = 0
         next_yield = 0
+
+        def submit_idle():
+            nonlocal next_submit
+            if all(record["ready"] for record in records):
+                for record in records:
+                    if (record["task"] is None and next_submit < len(items)
+                            and (not ordered or next_submit < next_yield + count)):
+                        record["connection"].send((next_submit, items[next_submit]))
+                        record["task"] = next_submit
+                        next_submit += 1
+
         while next_yield < len(items):
             connections = wait(list(by_connection), timeout=0.2)
             for connection in connections:
@@ -224,20 +310,24 @@ def ordered_process_map(
                     raise RemoteWorkerError(
                         f"worker {process.pid} exited unexpectedly (exitcode={process.exitcode}, "
                         f"task={record['task']}); inspect the worker log")
-            # Bounded lookahead prevents a slow first model from causing every
-            # later model's gridded summaries to accumulate in parent memory.
-            while next_yield in pending:
-                message = pending.pop(next_yield)
-                message.pop("kind", None)
-                yield message
-                next_yield += 1
-            if all(record["ready"] for record in records):
-                for record in records:
-                    if (record["task"] is None and next_submit < len(items)
-                            and next_submit < next_yield + count):
-                        record["connection"].send((next_submit, items[next_submit]))
-                        record["task"] = next_submit
-                        next_submit += 1
+            if ordered:
+                # Preserve bounded lookahead for large model result payloads.
+                while next_yield in pending:
+                    message = pending.pop(next_yield)
+                    message.pop("kind", None)
+                    yield message
+                    next_yield += 1
+                submit_idle()
+            else:
+                # One active task per worker remains the concurrency bound.
+                # Refill before yielding: consumers may spend time checking
+                # artifact hashes while subsequent tiles continue to compute.
+                submit_idle()
+                while pending:
+                    message = pending.pop(next(iter(pending)))
+                    message.pop("kind", None)
+                    next_yield += 1
+                    yield message
         successful = True
     finally:
         _stop_workers(records, successful)

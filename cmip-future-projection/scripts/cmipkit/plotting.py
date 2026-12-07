@@ -34,6 +34,7 @@ import numpy as np
 from matplotlib.patches import Rectangle
 
 from .config import Config
+from . import spatial
 
 log = logging.getLogger("cmipkit.plotting")
 
@@ -426,7 +427,33 @@ def _map_axes(fig, rect, extent, projection: str = "PlateCarree"):
     return ax, ax.transData
 
 
-def _region_boxes(ax, cfg: Config, transform=None) -> None:
+def _display_region_intervals(region: Dict[str, Any], lon_values: Optional[np.ndarray]):
+    """Return region longitude rectangles in the plotted axis convention."""
+    try:
+        _, canonical = spatial.region_intervals(region)
+    except spatial.SpatialRangeError:
+        # Configuration preflight reports the detailed error.  Keep plotting
+        # defensive when called directly with a partially edited config.
+        raw = sorted(float(v) for v in region["lon"])
+        return [(raw[0], raw[1])]
+    use_signed = bool(lon_values is not None and np.asarray(lon_values).size
+                      and np.nanmin(lon_values) < 0.0
+                      and np.nanmax(lon_values) <= 180.0)
+    if not use_signed:
+        return canonical
+    converted = []
+    for lo, hi in canonical:
+        if lo < 180.0 and hi <= 180.0:
+            converted.append((lo, hi))
+        elif lo >= 180.0:
+            converted.append((lo - 360.0, hi - 360.0))
+        else:
+            converted.append((lo, 180.0))
+            converted.append((-180.0, hi - 360.0))
+    return converted
+
+
+def _region_boxes(ax, cfg: Config, transform=None, lon_values: Optional[np.ndarray] = None) -> None:
     if not cfg.get_path("plots.maps.regions", True):
         return
     regions = []
@@ -437,13 +464,15 @@ def _region_boxes(ax, cfg: Config, transform=None) -> None:
         if not reg:
             continue
         lat = sorted(reg["lat"])
-        lon = sorted(reg["lon"])
-        ax.add_patch(
-            Rectangle((lon[0], lat[0]), lon[1] - lon[0], lat[1] - lat[0], fill=False,
-                      edgecolor="k", lw=1.3, transform=transform, zorder=12)
-        )
+        intervals = _display_region_intervals(reg, lon_values)
+        for lon_lo, lon_hi in intervals:
+            if lon_hi <= lon_lo:
+                continue
+            ax.add_patch(Rectangle((lon_lo, lat[0]), lon_hi - lon_lo, lat[1] - lat[0], fill=False,
+                                   edgecolor="k", lw=1.3, transform=transform, zorder=12))
         if reg.get("name"):
-            ax.text(lon[0] + 0.5, lat[1] + 0.5, reg["name"], fontsize=8, transform=transform, zorder=13,
+            label_lon = intervals[0][0] if intervals else float(reg["lon"][0])
+            ax.text(label_lon + 0.5, lat[1] + 0.5, reg["name"], fontsize=8, transform=transform, zorder=13,
                     bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.7))
 
 
@@ -505,7 +534,7 @@ def maps(
                 ax.scatter(mlon[panel.stipple], mlat[panel.stipple], s=2.5, c="k", marker=".",
                            alpha=float(cfg.get_path("plots.maps.stipple_alpha", 0.05)) * 8, linewidths=0,
                            transform=transform, zorder=9)
-            _region_boxes(ax, cfg, transform)
+            _region_boxes(ax, cfg, transform, panel.lon)
             ax.set_title(panel.label, fontsize=10, loc="left")
             if c == 0 and r < len(row_labels):
                 ax.text(-0.06, 0.5, row_labels[r], transform=ax.transAxes, rotation=90, va="center",

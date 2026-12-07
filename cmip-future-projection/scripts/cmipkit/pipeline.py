@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import closing
+import hashlib
 import json
 import logging
 import os
@@ -38,7 +39,7 @@ from .config import (Config, ConfigError, resolve_months, write_manifest, write_
 
 log = logging.getLogger("cmipkit.pipeline")
 
-STAGES = ("prepare", "correct", "ensemble", "extremes", "daily", "events", "figures", "report")
+STAGES = ("prepare", "correct", "ensemble", "extremes", "daily", "events", "daily_grid", "figures", "report")
 
 
 def _setup_logging(outdir: str, verbose: bool = True, *, filename: str = "run.log",
@@ -116,6 +117,12 @@ def _fmt(x: Any, nd: int = 3) -> str:
     return f"{val:.{nd}f}"
 
 
+def _event_bootstrap_seed(seed: int, model: str) -> int:
+    """Derive a stable model stream without process or task-order dependence."""
+    key = f"cmipkit-event-bootstrap-v1\0{seed}\0{model}".encode("utf-8")
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "big")
+
+
 _PARALLEL_PIPELINE = None
 _PARALLEL_STAGE = None
 _PARALLEL_DATA = None
@@ -178,6 +185,7 @@ class Pipeline:
         self.cfg = cfg
         self.name = cfg.name
         self.outdir = os.path.abspath(cfg.outdir)
+        self._daily_grid_mode = bool(cfg.get_path("daily_grid.enabled", False))
         self.previous_run_directory = None
         previous_path = os.path.join(self.outdir, "config.resolved.yaml")
         if os.path.isfile(previous_path):
@@ -188,17 +196,29 @@ class Pipeline:
             for value in (previous, current):
                 for key in ("_config_path", "_config_dir", "plots", "runtime", "quality"):
                     value.pop(key, None)
+                grid_options = value.get("daily_grid")
+                if not isinstance(grid_options, dict) or not grid_options.get("enabled", False):
+                    value.pop("daily_grid", None)
+                else:
+                    for key in ("time_chunk", "memory_budget_mb", "io_workers", "resume"):
+                        grid_options.pop(key, None)
             if previous != current:
                 if not cfg.get_path("runtime.overwrite", False):
                     raise ConfigError("output directory contains a different scientific configuration; choose a new project.outdir or explicitly use --overwrite")
                 self.previous_run_directory = self.outdir + ".previous-" + str(time.time_ns())
                 os.rename(self.outdir, self.previous_run_directory)
         os.makedirs(self.outdir, exist_ok=True)
-        self.dirs = _dirs(self.outdir)
+        if self._daily_grid_mode:
+            self.dirs = {"root": self.outdir, "logs": os.path.join(self.outdir, "logs"),
+                         "daily_grid": os.path.join(self.outdir, "daily_grid")}
+            for directory in self.dirs.values():
+                os.makedirs(directory, exist_ok=True)
+        else:
+            self.dirs = _dirs(self.outdir)
         # Construction (including an early failure or a never-started run)
         # must not keep the output directory locked by an open log file.
         self.log = logging.getLogger("cmipkit")
-        self.source = io.DataSource(cfg)
+        self.source = io.DataSource(cfg, create_dirs=not self._daily_grid_mode)
         self.template: Optional[xr.DataArray] = None
         self.obs_field: Optional[xr.DataArray] = None
         self.obs_years: Optional[np.ndarray] = None
@@ -218,6 +238,7 @@ class Pipeline:
         self.kruskal: Dict[str, float] = {}
         self.daily: Dict[str, Any] = {}
         self.events: Dict[str, Any] = {}
+        self.daily_grid_result: Dict[str, Any] = {}
         self._finished: Dict[str, Any] = {}
         self.manifest: Dict[str, Any] = {}
         self.input_inventory: List[Dict[str, Any]] = []
@@ -232,6 +253,8 @@ class Pipeline:
             "start_method": "spawn",
             "stages": {},
         }
+        from .parallel import platform_worker_limit
+        self.parallel["platform_worker_limit"] = platform_worker_limit()
 
     # ------------------------------------------------------------------
     # public API
@@ -258,8 +281,13 @@ class Pipeline:
         self.log.info("=== %s | stages: %s ===", self.name, ", ".join(stages))
         actions = {"prepare": self.prepare, "correct": self.correct, "ensemble": self.ensemble_stage,
                    "extremes": self.extremes_stage, "daily": self.daily_stage,
-                   "events": self.events_stage, "figures": self.figures, "report": self.write_report}
+                   "events": self.events_stage, "daily_grid": self.daily_grid_stage,
+                   "figures": self.figures, "report": self.write_report}
         try:
+            if self._daily_grid_mode:
+                write_resolved(self.cfg, os.path.join(self.outdir, "config.resolved.yaml"))
+                self.manifest = write_manifest(self.cfg, os.path.join(self.outdir, "manifest.json"),
+                                               {"status": "running", "workflow": "daily_grid"})
             self._check_quality()
             for stage in stages:
                 actions[stage]()
@@ -313,8 +341,9 @@ class Pipeline:
                               "preflight_inputs": self.input_inventory,
                               "inputs": list(self.source.actual_inputs.values()) + self.daily_input_inventory,
                               "actual_inputs": list(self.source.actual_inputs.values()) + self.daily_input_inventory,
-                              "models_loaded": list(self.series),
+                              "models_loaded": list(self.models) if self._daily_grid_mode else list(self.series),
                               "event_frequency": self._finished.get("events"),
+                              "daily_grid": self._finished.get("daily_grid"),
                               "model_members": self.source.model_members,
                               "parallel": self.parallel,
                               "quality": {
@@ -356,6 +385,79 @@ class Pipeline:
         if lower is None and upper is None:
             return values
         return values.clip(min=lower, max=upper) if isinstance(values, xr.DataArray) else np.clip(values, lower, upper)
+
+    def daily_grid_stage(self) -> None:
+        """Execute the independent daily per-cell tile workflow."""
+        from .grid_daily import run_grid_daily
+
+        summary = run_grid_daily(self.cfg, preflight_result=self.quality_report)
+        self.daily_grid_result = summary
+        self.models = list(summary.get("models", []))
+        self.source.model_members.update(summary.get("model_members", {}))
+        self.daily_input_inventory = list(summary.get("actual_inputs", []))
+        self.parallel["stages"]["daily_grid"] = summary.get("parallel", {})
+        self.parallel["start_method"] = summary.get("parallel", {}).get("start_method", "none")
+        self._finished["daily_grid"] = summary
+        if summary.get("status") in ("failed", "interrupted"):
+            raise ConfigError(f"daily_grid returned status {summary['status']}; inspect its tile diagnostics")
+
+    def _write_daily_grid_report(self) -> None:
+        """Summarize cellwise results without reading annual or regional fields."""
+        summary = self.daily_grid_result
+        cfg = self.cfg
+        calibration = cfg.get_path("correction.params_period") or cfg.period("reference_climate")
+        lines = [f"# {self.name}: daily grid correction", "",
+                 f"- Variable: {cfg.varname} ({cfg.units}).",
+                 f"- Calibration: {calibration[0]}-{calibration[1]}; correction: {cfg.get_path('correction.method')}.",
+                 f"- Daily months: {cfg.get_path('daily_grid.months')}; grouping: {cfg.get_path('daily_grid.grouping')}.",
+                 f"- Application periods: {cfg.get_path('correction.apply_to')}; output dtype: {cfg.get_path('daily_grid.output_dtype')}.",
+                 f"- Per-cell requirements: at least {cfg.get_path('daily_grid.min_samples')} finite samples and "
+                 f"valid fraction {cfg.get_path('daily_grid.min_valid_fraction')} within each fitted group.",
+                 f"- Models: {', '.join(map(str, summary.get('models', [])))}.",
+                 f"- Status: {summary.get('status', 'completed')}; completed model/tile tasks: {summary.get('tiles_completed', 0)}; "
+                 f"reused model/tile tasks: {summary.get('tiles_reused', 0)}.", "",
+                 "Each output retains the daily time axis and individual target-grid cells. "
+                 "When adjustment requires fitted parameters, fitting uses the declared historical calibration period. "
+                 "Quantile-delta mapping additionally uses the distribution of each supplied application window. "
+                 "With method none, or for categories outside correction.apply_to, outputs retain the original "
+                 "values after unit conversion and spatial interpolation.", "",
+                 "For categories that are adjusted, cells without sufficient valid calibration data retain missing "
+                 "corrected values and their diagnostic status. "
+                 "Spatial interpolation is not a bias-adjustment method; cells outside source support are not extrapolated.", "",
+                 "## Tile and memory plan", "", "| Setting | Value |", "|---|---|" ]
+        plan = summary.get("plan", {})
+        for key in ("grid_shape", "grid_cells", "tile_shape", "tile_count", "task_count", "requested_workers",
+                    "effective_workers", "worker_threads", "io_workers", "time_chunk", "memory_budget_mb",
+                    "estimated_worker_mb", "coordinator_reserve_mb", "estimated_total_mb",
+                    "multiplicative_resolved", "estimated_uncompressed_output_gib",
+                    "estimated_workspace_uncompressed_gib"):
+            if key in plan:
+                lines.append(f"| {key} | {plan[key]} |")
+        lines.extend(["", "Memory values are planning estimates, not an operating-system memory limit.", "",
+                      "## Output artifacts", ""])
+        artifacts = summary.get("artifacts", [])
+        if isinstance(artifacts, dict):
+            lines.extend(f"- {name}: {value}" for name, value in artifacts.items())
+        else:
+            for item in artifacts:
+                if isinstance(item, dict):
+                    label = "/".join(str(item.get(key)) for key in ("kind", "model", "experiment") if item.get(key))
+                    lines.append(f"- {label}: {item.get('path', '(see daily_grid/manifest.json)')}")
+                else:
+                    lines.append(f"- {item}")
+        if summary.get("diagnostics"):
+            lines.extend(["", "## Diagnostics", ""])
+            diagnostics = summary["diagnostics"]
+            if isinstance(diagnostics, dict):
+                for key, value in diagnostics.items():
+                    if not isinstance(value, (list, dict)):
+                        lines.append(f"- {key}: {value}")
+            lines.append("Full execution and diagnostic records are linked from daily_grid/manifest.json.")
+        report_path = os.path.join(self.outdir, "report.md")
+        with open(report_path, "w", encoding="utf-8") as stream:
+            stream.write("\n".join(lines) + "\n")
+        self._finished["report"] = report_path
+        self.log.info("daily grid report written to %s", report_path)
 
     # ------------------------------------------------------------------
     # prepare
@@ -527,12 +629,16 @@ class Pipeline:
         return RemoteWorkerError(f"{outcome.get('error_type', 'Error')}: {outcome.get('error', '')}")
 
     def _model_outcomes(self, stage, data):
+        from .parallel import effective_worker_count, platform_worker_limit
         requested = int(self.cfg.get_path("runtime.workers", 1))
-        effective = min(requested, len(self.models))
+        effective = effective_worker_count(requested, len(self.models))
         metadata = {"effective_workers": effective, "start_method": "spawn" if effective > 1 else "serial",
+                    "platform_worker_limit": platform_worker_limit(),
                     "worker_pids": [], "elapsed_seconds": 0.0, "tasks": []}
         self.parallel["stages"][stage] = metadata
         started = time.perf_counter()
+        if effective < min(requested, len(self.models)):
+            self.log.warning("Windows process-wait limit reduces workers from %d to %d", requested, effective)
         self.log.info("%s: %d model worker(s), %d numerical thread(s) per child", stage,
                       effective, int(self.cfg.get_path("runtime.worker_threads", 1)))
         try:
@@ -1166,11 +1272,18 @@ class Pipeline:
             hist_dates, hist_values, months, range(baseline[0], baseline[1] + 1),
             hist_catalog, min_coverage=context["min_coverage"],
         )
+        ci_options = dict(context["ci_options"])
+        if ci_options["ci_method"] == "season_block_bootstrap":
+            ci_options["bootstrap_seed"] = _event_bootstrap_seed(ci_options["bootstrap_seed"], model)
         factor = events_mod.fit_rate_ratio(
             context["observed_rows"], hist_rows, min_events=context["min_events"],
-            max_factor=context["max_factor"],
+            max_factor=context["max_factor"], **ci_options,
         )
         summary = {"model": model, **factor}
+        if ci_options["ci_method"] == "season_block_bootstrap":
+            summary["bootstrap_seed_configured"] = context["ci_options"]["bootstrap_seed"]
+        for diagnostic in factor.get("ci_diagnostics", []):
+            self.log.warning("event CI %s: %s", model, diagnostic)
 
         catalog_rows = []
         for event in hist_catalog:
@@ -1377,6 +1490,8 @@ class Pipeline:
         self.log.info("event frequency correction: threshold %.4f %s %s; baseline %s-%s; months=%s",
                       threshold, operator, self.cfg.units, baseline[0], baseline[1], months)
 
+        correction_conf = conf.get("correction", {}) or {}
+        bootstrap_conf = correction_conf.get("bootstrap", {}) or {}
         context = {
             "threshold": threshold, "operator": operator, "months": months,
             "historical": hist_years, "future": future_years, "baseline": baseline,
@@ -1384,7 +1499,16 @@ class Pipeline:
             "gap_tolerance_days": int(conf.get("gap_tolerance_days", 0)),
             "min_coverage": float(conf.get("min_coverage", 0.8)),
             "min_events": int(conf.get("min_events", 5)),
-            "max_factor": (conf.get("correction", {}) or {}).get("max_factor"),
+            "max_factor": correction_conf.get("max_factor"),
+            "ci_options": {
+                "confidence": correction_conf.get("confidence", 0.95),
+                "ci_method": correction_conf.get("ci_method", "conditional_poisson"),
+                "bootstrap_samples": bootstrap_conf.get("n_resamples", 2000),
+                "block_length": bootstrap_conf.get("block_length", 1),
+                "bootstrap_seed": bootstrap_conf.get("seed", 0),
+                "resampling": bootstrap_conf.get("resampling", "independent"),
+                "min_seasons": bootstrap_conf.get("min_seasons", 5),
+            },
             "observed_rows": observed_rows, "index_spec": index_spec,
         }
         summaries, future_rows, catalog_rows = [], [], []
@@ -1410,7 +1534,11 @@ class Pipeline:
             "observed_rate_per_season", "model_event_count", "model_exposure_seasons",
             "model_rate_per_season", "factor_unbounded", "factor_applied",
             "factor_ci95_low", "factor_ci95_high", "confidence_level", "factor_capped",
+            "factor_ci_low", "factor_ci_high", "ci_method", "ci_status", "ci_diagnostics",
         ]
+        # Keep the legacy columns in their original order, then include all
+        # method diagnostics returned by the fit in a deterministic order.
+        factor_fields.extend(sorted(set().union(*(row.keys() for row in summaries)) - set(factor_fields)))
         future_fields = [
             "model", "scenario", "season_year", "valid_days", "expected_days",
             "exposure_fraction", "event_count", "raw_rate_per_season", "frequency_factor",
@@ -1422,13 +1550,21 @@ class Pipeline:
             "start_date", "end_date", "peak_date", "duration_days", "qualifying_days",
             "extreme_value", "threshold", "operator",
         ]
-        events_mod.write_csv_atomic(os.path.join(event_dir, "frequency_factors.csv"), summaries, factor_fields)
+        factor_csv_rows = [{**row, "ci_diagnostics": json.dumps(row.get("ci_diagnostics", []),
+                           ensure_ascii=False, separators=(",", ":"))} for row in summaries]
+        events_mod.write_csv_atomic(os.path.join(event_dir, "frequency_factors.csv"), factor_csv_rows, factor_fields)
         events_mod.write_csv_atomic(os.path.join(event_dir, "future_event_counts.csv"), future_rows, future_fields)
         events_mod.write_csv_atomic(os.path.join(event_dir, "observed_event_counts.csv"), observed_rows, count_fields)
         events_mod.write_csv_atomic(os.path.join(event_dir, "event_catalog.csv"), catalog_rows, catalog_fields)
         self.events = {
             "threshold": threshold, "threshold_mode": threshold_mode, "operator": operator,
             "months": months, "baseline": list(baseline),
+            "ci_method": context["ci_options"]["ci_method"],
+            "confidence_level": context["ci_options"]["confidence"],
+            "ci_scope": "fixed_threshold_rate_ratio",
+            "ci_target": "uncapped historical rate ratio, conditional on the fixed event threshold",
+            "bootstrap": (dict(bootstrap_conf, seed_strategy="sha256-v1(user_seed,model)")
+                          if context["ci_options"]["ci_method"] == "season_block_bootstrap" else None),
             "min_duration_days": int(conf.get("min_duration_days", 1)),
             "gap_tolerance_days": int(conf.get("gap_tolerance_days", 0)),
             "min_coverage": float(conf.get("min_coverage", 0.8)),
@@ -1440,6 +1576,8 @@ class Pipeline:
         self._finished["events"] = {
             "models_done": len(summaries), "threshold": threshold,
             "method": "rate_ratio", "future_rows": len(future_rows),
+            "ci_method": context["ci_options"]["ci_method"],
+            "confidence_level": context["ci_options"]["confidence"],
         }
         self.log.info("event frequency correction: %d/%d models; outputs in %s",
                       len(summaries), len(self.models), event_dir)
@@ -1755,6 +1893,9 @@ class Pipeline:
     # report
     # ------------------------------------------------------------------
     def write_report(self) -> None:
+        if self._daily_grid_mode:
+            self._write_daily_grid_report()
+            return
         tables = self._write_tables()
         path = os.path.join(self.outdir, "report.md")
         cfg = self.cfg
@@ -1876,16 +2017,41 @@ class Pipeline:
             lines.append("- The correction is a model-specific observed/model historical event-rate ratio. "
                          "Future values are frequency-adjusted expected counts per full season; event dates, "
                          "daily values and event magnitudes are not modified or synthesized.")
-            lines.append("- The 95% rate-ratio interval uses a conditional Poisson model and assumes independent "
-                         "declustered events; overdispersion and serial dependence require separate assessment.")
+            confidence_label = f"{100 * self.events['confidence_level']:g}%"
+            ci_method = self.events["ci_method"]
+            if ci_method == "conditional_poisson":
+                lines.append(f"- The {confidence_label} rate-ratio interval uses conditional_poisson and assumes "
+                             "independent Poisson counts; overdispersion and serial dependence require separate assessment.")
+            else:
+                bootstrap = self.events["bootstrap"]
+                lines.append(
+                    f"- The {confidence_label} rate-ratio interval uses season_block_bootstrap percentile endpoints: "
+                    f"{bootstrap['n_resamples']} resamples, block_length={bootstrap['block_length']} season-years, "
+                    f"resampling={bootstrap['resampling']}. "
+                    "Blocks retain counts together with their exposure; one-year blocks do not retain dependence between years."
+                )
+            lines.append("- Intervals target the uncapped historical ratio, conditional on the fixed event threshold. "
+                         "Scope: fixed_threshold_rate_ratio. Reference-quantile threshold estimation uncertainty "
+                         "and future count uncertainty are not propagated.")
             lines.append("- See events/frequency_factors.csv, events/future_event_counts.csv and "
                          "events/event_catalog.csv for model-level factors, annual counts and detected episodes.\n")
-            lines.append("| model | observed rate/season | model rate/season | factor applied | 95% Poisson CI |")
-            lines.append("|---|---:|---:|---:|---:|")
+            lines.append(f"| model | observed rate/season | model rate/season | factor applied | {confidence_label} CI | CI status |")
+            lines.append("|---|---:|---:|---:|---:|---|")
             for item in self.events["models"]:
-                ci = f"{_fmt(item['factor_ci95_low'])} .. {_fmt(item['factor_ci95_high'])}"
+                low = _fmt(item["factor_ci_low"]) if item["factor_ci_low"] is not None else "unavailable"
+                high = _fmt(item["factor_ci_high"]) if item["factor_ci_high"] is not None else "unavailable"
+                if item.get("factor_ci_low_unbounded", False):
+                    low = "+infinity"
+                if item.get("factor_ci_high_unbounded", False):
+                    high = "+infinity"
+                ci = f"{low} .. {high}"
                 lines.append(f"| {item['model']} | {_fmt(item['observed_rate_per_season'])} | "
-                             f"{_fmt(item['model_rate_per_season'])} | {_fmt(item['factor_applied'])} | {ci} |")
+                             f"{_fmt(item['model_rate_per_season'])} | {_fmt(item['factor_applied'])} | {ci} | "
+                             f"{item.get('ci_status', 'ok')} |")
+            lines.append("")
+            for item in self.events["models"]:
+                for diagnostic in item.get("ci_diagnostics", []):
+                    lines.append(f"- {item['model']} CI diagnostic: {diagnostic}")
             lines.append("")
 
         if self.daily:

@@ -415,9 +415,23 @@ def audit_grid(files: Sequence[str], spec: Dict[str, Any], *, label: str,
                 grids.add(grid.hexdigest())
                 if np.unique(da.longitude.values).size != da.longitude.size:
                     _finding(report, "warning", "cyclic_longitude", "duplicate cyclic longitude coordinates require value equality in the loader", file=str(path))
+                # Keep a compact spatial summary in the header report.  The
+                # preflight layer uses it to verify the actual coordinate
+                # extent after the configured source bbox has been selected;
+                # this catches files whose metadata bbox is broader than the
+                # coordinates they actually contain.
+                try:
+                    from . import spatial
+                    report_spatial = spatial.bounds_summary(
+                        spatial.rectangle_from_grid(da.latitude.values, da.longitude.values,
+                                                    label=f"{path} grid")
+                    )
+                except Exception as exc:
+                    report_spatial = {"error": str(exc)}
                 header.update(variable=variable, dims=dict(da.sizes), units=str(da.attrs.get("units", "")),
                               calendar=calendar, first_time=stamps[0], last_time=stamps[-1],
-                              identity=metadata, grid_fingerprint=grid.hexdigest())
+                              identity=metadata, grid_fingerprint=grid.hexdigest(),
+                              spatial=report_spatial)
                 time_blocks.append(values)
                 pending.append((path, header, parts, stamps))
         except Exception as exc:

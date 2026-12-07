@@ -72,8 +72,20 @@ unit conversion. Value limits use transformed, pre-aggregation units. Fix the
 cause; raising the limit or clipping values requires a scientific reason.
 
 **Empty regional subset.** Inspect latitude order, longitude convention and
-actual overlap. A region crossing 0°/180° needs wrap-aware bounds. Daily input
-still needs a bounded domain; removing the bbox entirely is not a general fix.
+actual overlap. v1.3.2 preflight reports no overlap as a configuration error and
+partial overlap according to `quality.coverage`. Check `grid.lon_360` before
+changing signs: `-100` and `260` are equivalent only after convention
+normalization. A region crossing the date line needs a wrapped interval, not a
+reordered non-wrapping pair. Daily input still needs a bounded domain; removing
+the bbox entirely is not a general fix.
+
+**Spatial coverage warning or error.** Compare `index.region` with every
+`data.reference.bbox`, `data.models.bbox` and the target `grid.lat/grid.lon`
+axes. If there is no intersection, fix the configuration or source file. If the
+intersection is only partial, decide whether the analysis scientifically permits
+using the available intersection; keep `quality.coverage: warn` only when that
+decision is explicit, and use `error` when full regional support is required.
+This check is geometric and does not replace a value-level missingness scan.
 
 **Curvilinear latitude/longitude or GeoTIFF input.** The native reader does not
 cover these formats/grids. Build an explicit tested adapter or precompute a

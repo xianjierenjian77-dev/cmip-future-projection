@@ -26,6 +26,8 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import yaml
 
+from . import spatial
+
 log = logging.getLogger("cmipkit.config")
 
 SEASONS = {
@@ -189,6 +191,20 @@ DEFAULTS: Dict[str, Any] = {
         },
         "plots": True,
     },
+    "daily_grid": {
+        "enabled": False,
+        "months": "ANN",
+        "grouping": "month",  # month | all
+        "tile_shape": [16, 16],
+        "time_chunk": 366,
+        "memory_budget_mb": 8192,
+        "io_workers": 8,
+        "resume": True,
+        "output_dtype": "float32",
+        "compression": 4,
+        "min_samples": 30,
+        "min_valid_fraction": 0.8,
+    },
     "events": {
         "enabled": False,
         "months": [6, 7, 8],
@@ -207,6 +223,15 @@ DEFAULTS: Dict[str, Any] = {
         "correction": {
             "method": "rate_ratio",
             "max_factor": None,
+            "confidence": 0.95,
+            "ci_method": "conditional_poisson",  # conditional_poisson | season_block_bootstrap
+            "bootstrap": {
+                "n_resamples": 2000,
+                "block_length": 1,
+                "seed": 0,
+                "resampling": "independent",  # independent | paired
+                "min_seasons": 5,
+            },
         },
     },
     "plots": {
@@ -560,6 +585,7 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
     """Return ``(errors, warnings)``; never raise so callers can report all."""
     errors: List[str] = []
     warnings: List[str] = []
+    grid_daily = cfg.get_path("daily_grid.enabled", False) is True
 
     def number(key: str, lo=None, hi=None, integer=False, nullable=False):
         value = cfg.get_path(key)
@@ -620,6 +646,9 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
             errors.append("scenario names must contain only letters, numbers, dot, underscore or hyphen")
         if sc == "historical":
             errors.append("data.models.scenarios must not contain 'historical' (that is the baseline experiment)")
+        elif sc == mod.get("historical_experiment", "historical"):
+            errors.append("data.models.scenarios must not contain the configured historical_experiment "
+                          "(baseline and scenario products require distinct experiment names)")
     if len(cfg.scenario_list()) != len(set(map(str, cfg.scenario_list()))):
         errors.append("data.models.scenarios must not contain duplicates")
     models = mod.get("models")
@@ -649,7 +678,7 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
         for flag in ("weight_by_days", "require_complete"):
             if not isinstance(aggregate.get(flag), bool):
                 errors.append(f"data.{group}.aggregate.{flag} must be boolean")
-    if kind == mkind == "grid":
+    if kind == mkind == "grid" and not grid_daily:
         if ref.get("aggregate", {}).get("stat") != mod.get("aggregate", {}).get("stat"):
             errors.append("reference and models must use the same aggregation statistic")
         try:
@@ -715,13 +744,24 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
             errors.append("index.projection.template_year must be an integer")
         if projection.get("template_period") is not None:
             year_pair(projection["template_period"], "index.projection.template_period")
-    if itype in ("region_mean", "region_mean_anomaly", "projection_index", "region_diff"):
+    if not grid_daily and itype in ("region_mean", "region_mean_anomaly", "projection_index", "region_diff"):
         if itype == "region_diff":
             regs = cfg.get_path("index.regions")
             if not regs or len(regs) != 2:
                 errors.append("index.regions must list exactly two regions [reference, target] for region_diff")
+            else:
+                for i, region in enumerate(regs):
+                    try:
+                        spatial.region_intervals(region, f"index.regions[{i}]")
+                    except spatial.SpatialRangeError as exc:
+                        errors.append(str(exc))
         elif not cfg.get_path("index.region") and itype != "projection_index":
             errors.append(f"index.region is required for index.type == {itype!r}")
+        elif cfg.get_path("index.region"):
+            try:
+                spatial.region_intervals(cfg.get_path("index.region"), "index.region")
+            except spatial.SpatialRangeError as exc:
+                errors.append(str(exc))
 
     # correction
     method = cfg.get_path("correction.method", "mean_std")
@@ -754,6 +794,48 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
         warnings.append("trend_correction imposes an observed-trend adjustment; report it as a sensitivity experiment")
     if cfg.get_path("correction.trend_correction.mode") not in ("difference", "ratio"):
         errors.append("correction.trend_correction.mode must be difference or ratio")
+
+    # Daily per-cell adjustment is a dedicated workflow. It neither computes
+    # an annual field nor reduces a field to the configured regional index.
+    if grid_daily:
+        if kind != "grid" or mkind != "grid":
+            errors.append("daily_grid requires gridded daily reference and model inputs")
+        if combine != "first":
+            errors.append("daily_grid requires data.models.member_combine: first; process members separately")
+        for incompatible in ("daily", "events", "extremes"):
+            if cfg.get_path(f"{incompatible}.enabled", False):
+                errors.append(f"daily_grid cannot be combined with {incompatible}.enabled; use separate runs")
+        if cfg.get_path("correction.trend_correction.enabled", False):
+            errors.append("daily_grid does not support correction.trend_correction")
+        try:
+            resolve_months(cfg.get_path("daily_grid.months"))
+        except (ConfigError, TypeError, ValueError) as exc:
+            errors.append(f"daily_grid.months: {exc}")
+        if cfg.get_path("daily_grid.grouping") not in ("month", "all"):
+            errors.append("daily_grid.grouping must be month or all")
+        shape = cfg.get_path("daily_grid.tile_shape")
+        if (not isinstance(shape, list) or len(shape) != 2 or
+                any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in shape)):
+            errors.append("daily_grid.tile_shape must contain two positive integers [latitude, longitude]")
+        for key in ("time_chunk", "memory_budget_mb", "io_workers"):
+            number(f"daily_grid.{key}", 1, integer=True)
+        number("daily_grid.compression", 0, 9, integer=True)
+        number("daily_grid.min_samples", 5, integer=True)
+        number("daily_grid.min_valid_fraction", 0, 1)
+        if not isinstance(cfg.get_path("daily_grid.resume"), bool):
+            errors.append("daily_grid.resume must be boolean")
+        if cfg.get_path("daily_grid.output_dtype") not in ("float32", "float64"):
+            errors.append("daily_grid.output_dtype must be float32 or float64")
+        calibration = cfg.get_path("correction.params_period") or cfg.get_path("periods.reference_climate")
+        if year_pair(calibration, "daily_grid calibration period"):
+            historical = cfg.get_path("periods.historical")
+            if (isinstance(historical, (list, tuple)) and len(historical) == 2
+                    and all(isinstance(y, int) and not isinstance(y, bool) for y in historical)
+                    and (calibration[0] < historical[0] or calibration[1] > historical[1])):
+                errors.append("daily_grid calibration period must be contained in periods.historical")
+        if cfg.get_path("index.region") or cfg.get_path("index.regions") or any(
+                cfg.get_path(f"index.{key}") for key in ("anomaly", "standardize", "detrend", "remove_zonal_mean")):
+            warnings.append("daily_grid processes every selected grid cell; index settings are not applied")
 
     if cfg.get_path("grid.method") not in ("linear", "nearest"):
         errors.append("grid.method must be linear or nearest; conservative regridding is not implemented")
@@ -878,6 +960,21 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
         if event_cfg.get("correction", {}).get("method", "rate_ratio") != "rate_ratio":
             errors.append("events.correction.method currently supports only rate_ratio")
         number("events.correction.max_factor", 0.000001, nullable=True)
+        number("events.correction.confidence", 0, 1)
+        confidence = cfg.get_path("events.correction.confidence")
+        if (isinstance(confidence, (int, float)) and not isinstance(confidence, bool)
+                and confidence in (0, 1)):
+            errors.append("events.correction.confidence must be strictly between 0 and 1")
+        ci_method = cfg.get_path("events.correction.ci_method")
+        if ci_method not in ("conditional_poisson", "season_block_bootstrap"):
+            errors.append("events.correction.ci_method must be conditional_poisson or season_block_bootstrap")
+        if ci_method == "season_block_bootstrap":
+            number("events.correction.bootstrap.n_resamples", 200, integer=True)
+            number("events.correction.bootstrap.block_length", 1, integer=True)
+            number("events.correction.bootstrap.seed", 0, integer=True)
+            number("events.correction.bootstrap.min_seasons", 2, integer=True)
+            if cfg.get_path("events.correction.bootstrap.resampling") not in ("independent", "paired"):
+                errors.append("events.correction.bootstrap.resampling must be independent or paired")
 
     # Raw-input quality checks. Value thresholds are explicit scientific choices,
     # not universal temperature/precipitation defaults.
@@ -915,7 +1012,7 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
     number("runtime.max_input_values", 1, integer=True)
     number("runtime.workers", 1, integer=True)
     number("runtime.worker_threads", 1, integer=True)
-    for key in ("extremes.enabled", "daily.enabled", "daily.plots", "events.enabled", "grid.lon_360",
+    for key in ("extremes.enabled", "daily.enabled", "daily.plots", "events.enabled", "daily_grid.enabled", "grid.lon_360",
                 "index.anomaly", "index.standardize", "index.detrend", "index.remove_zonal_mean",
                 "correction.trend_correction.enabled"):
         if not isinstance(cfg.get_path(key), bool):
@@ -946,7 +1043,7 @@ def validate_config(cfg: Config, user_keys: Optional[set] = None):
     return errors, warnings
 
 
-PIPELINE_STAGES = ("prepare", "correct", "ensemble", "extremes", "daily", "events", "figures", "report")
+PIPELINE_STAGES = ("prepare", "correct", "ensemble", "extremes", "daily", "events", "daily_grid", "figures", "report")
 
 
 def plan_stages(cfg: Config, requested=None) -> List[str]:
@@ -958,11 +1055,19 @@ def plan_stages(cfg: Config, requested=None) -> List[str]:
         raise ConfigError(f"unknown stages: {sorted(unknown)}; valid stages: {PIPELINE_STAGES}")
     if not tokens:
         raise ConfigError("at least one stage is required")
+    if cfg.get_path("daily_grid.enabled", False):
+        incompatible = set(tokens) - {"all", "daily_grid", "report"}
+        if incompatible:
+            raise ConfigError(f"daily_grid is a dedicated workflow; incompatible stages: {sorted(incompatible)}")
+        return ["daily_grid", "report"] if "all" in tokens or "report" in tokens else ["daily_grid"]
+    if "daily_grid" in tokens:
+        raise ConfigError("the daily_grid stage requires daily_grid.enabled: true")
     if "all" in tokens:
         tokens = list(PIPELINE_STAGES)
     enabled = {"extremes": bool(cfg.get_path("extremes.enabled")),
                "daily": bool(cfg.get_path("daily.enabled")),
-               "events": bool(cfg.get_path("events.enabled"))}
+               "events": bool(cfg.get_path("events.enabled")),
+               "daily_grid": False}
     figs = set(cfg.get_path("plots.figures") or [])
     fig_deps = []
     if figs & {"timeseries", "combined"}:
@@ -974,7 +1079,7 @@ def plan_stages(cfg: Config, requested=None) -> List[str]:
     if enabled["daily"] and cfg.get_path("daily.plots", True):
         fig_deps.append("daily")
     dependencies = {"prepare": [], "correct": ["prepare"], "ensemble": ["correct"],
-                    "extremes": ["ensemble"], "daily": ["prepare"], "events": ["prepare"],
+                    "extremes": ["ensemble"], "daily": ["prepare"], "events": ["prepare"], "daily_grid": [],
                     "figures": fig_deps,
                     "report": ["ensemble", "figures"] + [s for s, yes in enabled.items() if yes]}
     needed = set()

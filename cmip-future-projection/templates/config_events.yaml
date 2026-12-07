@@ -161,6 +161,14 @@ events:
   correction:
     method: rate_ratio
     max_factor: null
+    confidence: 0.95
+    ci_method: conditional_poisson  # Opt in with season_block_bootstrap.
+    bootstrap:
+      n_resamples: 2000
+      block_length: 1  # Whole season-years; increase for serial dependence.
+      seed: 0  # Stable per-model streams also reproduce with multiple workers.
+      resampling: independent  # paired requires scientifically matched years.
+      min_seasons: 5
 
 # Event counts are estimated from complete-enough seasonal exposure.
 # Increase runtime.workers after a serial pilot; workers process whole models.
