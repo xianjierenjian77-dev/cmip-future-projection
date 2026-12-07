@@ -89,7 +89,11 @@ jobs:
       - name: Check event confidence interval spawn equivalence
         run: python cmip-future-projection/tests/test_event_ci_pipeline.py
       - name: Check daily grid spawn, calendars and restart
+        shell: pwsh
         run: |
           python cmip-future-projection/tests/test_grid_daily_io.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python cmip-future-projection/tests/test_grid_daily.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python cmip-future-projection/tests/test_daily_grid_integration.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

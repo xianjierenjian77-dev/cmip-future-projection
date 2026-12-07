@@ -229,7 +229,9 @@ def _atomic_netcdf(dataset, path, *, compression, time_chunk, output_dtype=None)
             encoding[name] = options
         with _IO_SEMAPHORE if _IO_SEMAPHORE is not None else nullcontext():
             dataset.to_netcdf(temporary, engine="netcdf4", format="NETCDF4", encoding=encoding)
-            with open(temporary, "rb") as stream:
+            # Windows fsync/_commit requires a writable descriptor even after
+            # the NetCDF writer has closed and flushed its own handle.
+            with open(temporary, "r+b") as stream:
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
     finally:

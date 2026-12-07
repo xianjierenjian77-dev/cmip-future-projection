@@ -557,7 +557,8 @@ def _merge_artifact(entries, destination, plan, cfg, *, kind, model, experiment)
                                 selection.append(slice(selected.start + offset, selected.stop + offset))
                             target[tuple(selection)] = variable[slices]
             output.sync()
-        with open(temporary, "rb") as stream:
+        # Reopen writable: Windows fsync/_commit rejects a read-only handle.
+        with open(temporary, "r+b") as stream:
             os.fsync(stream.fileno())
         os.replace(temporary, destination)
     finally:

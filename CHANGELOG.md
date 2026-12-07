@@ -25,6 +25,10 @@
   preserving the requested count; Linux can use the full resource-limited plan.
   Preserve configured historical experiment labels in final NetCDF metadata and
   reject collisions between historical and future experiment names.
+- Flush temporary NetCDF files through writable handles on Windows before
+  atomic replacement. Test that flush failures preserve previous products and
+  never publish partial replacements; make grouped Windows CI commands fail
+  immediately when any script fails.
 - Add whole-grid numerical references, real spawn, calendar, resource-budget,
   corruption/restart and interrupted-assembly tests, plus a reproducible small
   synthetic 1/2/4-worker benchmark. Preserve existing annual/monthly, regional

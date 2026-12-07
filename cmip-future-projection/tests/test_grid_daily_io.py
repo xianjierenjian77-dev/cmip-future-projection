@@ -1,5 +1,6 @@
 """Focused bounded-I/O and per-cell statistical contracts for daily grids."""
 from pathlib import Path
+import os
 import sys
 import tempfile
 import unittest
@@ -9,8 +10,8 @@ import numpy as np
 import xarray as xr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from cmipkit import io
-from cmipkit.config import ConfigError
+from cmipkit import grid_daily, grid_daily_worker, io
+from cmipkit.config import Config, ConfigError
 from cmipkit.grid_daily_io import inspect_source, load_tile
 from cmipkit.grid_daily_worker import apply_groups, execute_tile, fit_groups, initialize_worker
 
@@ -39,6 +40,70 @@ class TiledDailyIO(unittest.TestCase):
         path = self.root / name
         data.to_netcdf(path)
         return str(path)
+
+    def netcdf_publishers(self):
+        data = field(self.dates)
+        shard = self.root / "shard.nc"
+        config = Config({"daily_grid": {"tile_shape": [2, 2], "time_chunk": 3, "compression": 1}})
+        plan = {"target_grid": {axis: data[axis].values for axis in ("latitude", "longitude")},
+                "fingerprint": "flush-contract"}
+
+        def write_shard(destination):
+            grid_daily_worker._atomic_netcdf(data.to_dataset(), destination,
+                                            compression=1, time_chunk=3)
+
+        def merge(destination):
+            grid_daily._merge_artifact([{"path": str(shard), "bounds": [0, 2, 0, 2]}],
+                                      destination, plan, config, kind="corrected",
+                                      model="M", experiment="historical")
+
+        return data, shard, write_shard, merge
+
+    def test_netcdf_publishers_sync_writable_descriptors_before_replacement(self):
+        data, shard, write_shard, merge = self.netcdf_publishers()
+        real_sync, real_replace = os.fsync, os.replace
+        calls = []
+
+        def writable_sync(descriptor):
+            # A zero-byte write changes no contents, but rejects read-only
+            # descriptors on POSIX, reproducing Windows' stricter fsync need.
+            os.write(descriptor, b"")
+            real_sync(descriptor)
+            calls.append("sync")
+
+        def replace_after_sync(source, destination):
+            self.assertEqual(calls[-1], "sync")
+            real_replace(source, destination)
+            calls.append("replace")
+
+        with mock.patch.object(os, "fsync", side_effect=writable_sync), \
+                mock.patch.object(os, "replace", side_effect=replace_after_sync):
+            write_shard(shard)
+            merge(self.root / "merged.nc")
+        self.assertEqual(calls, ["sync", "replace", "sync", "replace"])
+        for path in (shard, self.root / "merged.nc"):
+            with xr.open_dataset(path) as output:
+                np.testing.assert_array_equal(output.tas.values, data.values)
+
+    def test_failed_netcdf_sync_preserves_destinations_and_removes_temporary_files(self):
+        _, shard, write_shard, merge = self.netcdf_publishers()
+        write_shard(shard)
+        for name, publish in (("tile", write_shard), ("assembled", merge)):
+            with self.subTest(publisher=name):
+                destination = self.root / f"{name}.nc"
+                publish(destination)
+                original = destination.read_bytes()
+                with mock.patch.object(os, "fsync", side_effect=OSError("synthetic flush failure")):
+                    with self.assertRaisesRegex(OSError, "synthetic flush failure"):
+                        publish(destination)
+                self.assertEqual(destination.read_bytes(), original)
+                destination.unlink()
+                with mock.patch.object(os, "fsync", side_effect=OSError("synthetic flush failure")):
+                    with self.assertRaisesRegex(OSError, "synthetic flush failure"):
+                        publish(destination)
+                self.assertFalse(destination.exists())
+                self.assertFalse(list(self.root.glob(".daily-grid-*")))
+                self.assertFalse(list(self.root.glob("*.partial")))
 
     def test_headers_are_value_free_and_multifile_times_sort_once(self):
         data = field(self.dates)
