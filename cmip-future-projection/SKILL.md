@@ -1,6 +1,6 @@
 ---
 name: cmip-future-projection
-description: "Prepare, inspect, run, or repair reproducible CMIP6/CMIP5 future-projection analyses using local rectilinear NetCDF/GRIB fields or annual CSV/NPZ series. Use for raw CMIP quality checks, future scenarios, seasonal or regional indices, explicitly chosen bias adjustment, multi-model summaries, multi-core model processing, projection figures, daily POT/GPD or block-maxima analysis, and generic daily threshold-event frequency correction. Also use when a user provides an existing CMIP configuration or asks to generalize a projection workflow. 支持原始 CMIP 数据质量检查、多模式多核并行、CMIP6 未来预估、情景比较、偏差订正、区域指数、极值分析和事件频率订正；不将年度均值自动视为块极值。"
+description: "Prepare, inspect, run, or repair reproducible CMIP6/CMIP5 future-projection analyses using local rectilinear NetCDF/GRIB fields or annual CSV/NPZ series. Use for raw CMIP quality checks, future scenarios, seasonal or regional indices, explicitly chosen bias adjustment, multi-model summaries, multi-core model processing, full-domain daily grid-cell correction from NetCDF using restartable spatial tiles, projection figures, daily POT/GPD or block-maxima analysis, and generic daily threshold-event frequency correction. Also use when a user provides an existing CMIP configuration or asks to generalize a projection workflow. 支持全域日尺度逐格点订正、空间分块断点续算、原始 CMIP 数据质量检查、多模式多核并行、CMIP6 未来预估、情景比较、偏差订正、区域指数、极值分析和事件频率订正；不将年度均值自动视为块极值。"
 ---
 
 # CMIP future projections
@@ -17,6 +17,7 @@ Use the bundled CLI where its supported methods fit. Keep the main task moving; 
 | A new analysis with local fields | Start with the grid template; establish variable, units, calendar, aggregation and index. |
 | Precomputed yearly indices | Use the series template; do not invent gridded observations or apply index preprocessing again. |
 | Daily regional extremes | Use a daily template; reduce each day's field to the requested regional series before fitting POT or block maxima. |
+| Daily correction at every grid cell | Use `daily-grid`; retain daily latitude/longitude fields and distribute complete temporal windows over spatial tiles. Read [daily-grid.md](references/daily-grid.md). |
 | Event-count/frequency correction | Use the events template; define a daily regional threshold event, historical rate-ratio calibration and future expected counts. |
 | Only a plan or method review | Review the inputs and assumptions; do not start a full analysis or download an archive. |
 | Data not yet available | Prepare a concrete configuration and list the exact missing data. Discover available paths/sources first; never substitute synthetic data into a scientific result. |
@@ -68,6 +69,7 @@ Choose one starter:
 | regional-extremes | Maxima of a regional daily series |
 | daily | Threshold events in a regional daily series using POT/GPD |
 | events | Configurable threshold-event definition and historical event-frequency ratio; reports future expected counts without changing daily values |
+| daily-grid | Full-domain daily per-cell NetCDF correction with spatial tiling, a memory budget, bounded I/O concurrency and verified restart checkpoints |
 
 Edit the generated config.yaml before running. Relative paths resolve from the configuration file's directory, regardless of the shell's working directory.
 Paths support ~ and environment variables; undefined environment variables are errors.
@@ -87,7 +89,7 @@ python <skill-dir>/scripts/run.py run <run-dir>/config.yaml
 ~~~
 
 - Configuration validation checks settings, types and incompatible combinations.
-- Input preflight checks every selected file's header and time coordinates, including cross-file consistency and requested seasonal coverage. It does not read every data value.
+- Input preflight checks every selected file's header and time coordinates, including cross-file consistency and requested seasonal coverage. It also checks that `index.region` is covered by each selected source bbox and by the configured target grid before large arrays are loaded. It does not read every data value.
 - Use --check-data to scan the selected time/level/region in bounded chunks. Review missingness, infinities and explicit value limits before accepting the input.
 - Use quality.coverage: error when complete requested coverage is required; the default reports missing coverage as warnings. Define any value limits in transformed, pre-aggregation units.
 - A dry run prints the input inventory and execution plan without creating analysis outputs.
@@ -98,13 +100,26 @@ python <skill-dir>/scripts/run.py run <run-dir>/config.yaml
 - A changed scientific configuration requires a new project.outdir or explicit --overwrite. Never delete the user's run directory as a routine troubleshooting step.
 - Keep runtime.workers: 1 for serial execution. Set runtime.workers or pass run --workers N to process independent models in spawned processes; keep runtime.worker_threads: 1 initially. Read [parallel.md](references/parallel.md) before sizing concurrency or using the Python API.
 
-Stages are prepare, correct, ensemble, extremes, daily, events, figures, report.
+The existing regional workflow stages are prepare, correct, ensemble, extremes, daily, events, figures, report.
 A request such as --stages figures automatically includes the upstream computations needed by the requested figures.
 This is dependency planning within one run, not a promise to reload all previous products.
 Parallelize whole models, retaining each calibration/application window and member choice. The daily and events stages also run independent model tasks in the spawned workers. Keep input quality checks, reference preparation and final ensemble/figure/report assembly in the coordinating process.
 The loader cache is keyed by source-file metadata, preprocessing settings, grid and implementation version. It is not a cryptographic archive checksum.
 Read [quality-control.md](references/quality-control.md) for scan levels, thresholds, report interpretation and memory limits.
 Preserve raw inputs. Do not automatically fill missing dates, interpolate missing values or clip outliers to make checks pass.
+
+With `daily_grid.enabled: true`, use the separate `daily_grid -> report` route.
+It preserves each daily grid cell and does not perform annual preparation or
+regional averaging. Read [daily-grid.md](references/daily-grid.md). This route
+accepts rectilinear NetCDF input and requires netCDF4 for streamed output;
+convert GRIB first because its decoding granularity is not bounded by a spatial
+selection. Set `daily_grid.memory_budget_mb` from available RAM. Here
+`runtime.workers` caps a flat `(model, spatial tile)` pool, further limited by
+task count and memory estimates; keep `runtime.worker_threads: 1` initially.
+Each tile retains complete calibration/application groups, including QDM future
+ranks. Inspect the read-only plan, per-cell parameter validity, and completed
+manifest. Restart the same configuration to reuse hash-verified completed tiles.
+Existing regional daily/extreme/event stages use separate configurations.
 
 ## 5. Apply methods with their actual meaning
 
@@ -118,6 +133,12 @@ Cross-year seasons such as DJF use the ending year and include the previous Dece
 Drop incomplete seasons by default; retain missing data as missing, including for counts and sums.
 
 The bundled interpolation supports one-dimensional latitude/longitude grids.
+Spatial preflight normalizes equivalent longitude conventions (`0--360` and
+`-180--180`) before comparing the requested region with source bboxes and target
+axes. A wrapped interval crossing the date line is treated as a circular interval.
+No-overlap is an error; partial overlap follows `quality.coverage` (`warn` reports
+and continues on the intersection, `error` stops the run). This is a coverage
+guard, not conservative remapping or downscaling.
 Cosine-latitude regional weighting requires regularly spaced coordinates; use a validated cell-area workflow for other grids.
 Curvilinear/rotated grids, GeoTIFF collections, conservative remapping and downscaling require external preprocessing.
 Record that preprocessing and do not call interpolation bias correction or downscaling.
@@ -140,7 +161,7 @@ QDM additionally estimates a CDF from the supplied application window: record th
 The events stage provides a separate frequency-only expected-count adjustment for daily regional threshold events; it does not alter precipitation dry/wet-day occurrence in the daily field or synthesize event dates. A multiplicative ratio with a zero modeled denominator and a nonzero observed quantile requires a different, justified method.
 Physical clipping changes moments and tails; examine the result.
 
-Use region_mean, region_mean_anomaly, region_diff, projection_index or precomputed series as supported.
+Use region_mean, region_mean_anomaly, region_diff, projection_index or precomputed series as supported. The requested region must be spatially covered by the selected inputs and target grid; inspect the preflight report before interpreting a partial-overlap run.
 Apply future standardization with fixed historical parameters. Detrending removes the projected trend and belongs to explicit variability diagnostics.
 For series inputs, preprocess anomalies or standardized values upstream and document that definition.
 

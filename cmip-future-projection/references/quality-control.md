@@ -80,6 +80,27 @@ separate from `aggregate.require_complete`: aggregation can discard incomplete
 seasons even when the quality inspection reported only a warning. Inspect the
 years actually retained by the analysis.
 
+### Spatial extent and longitude convention
+
+The spatial preflight checks the requested `index.region` against every selected
+source bbox and the configured target grid. The check is intentionally performed
+before the main field load so a typo cannot produce an empty regional reduction
+after a long multi-model run.
+
+- No intersection is an error for every `quality.coverage` setting.
+- An intersection that does not fully cover the requested region is a partial
+  coverage finding. `warn` records it and continues on the intersection;
+  `error` stops the run.
+- `grid.lon_360: true` compares longitudes in `0--360`; `false` compares them in
+  `-180--180`. Equivalent values are normalized before overlap is tested.
+- A region crossing the date line is a circular interval. A west bound numerically
+  larger than an east bound is therefore not automatically invalid.
+
+This check does not prove that the valid data fraction inside the intersection is
+adequate; land/ocean masks and nonfinite values are handled by the value scan and
+the configured missingness limits. It also does not perform conservative
+regridding or repair a region that was scientifically specified incorrectly.
+
 ### Units and decoded values
 
 `units_in` is an assertion about input metadata. The checker recognizes a limited

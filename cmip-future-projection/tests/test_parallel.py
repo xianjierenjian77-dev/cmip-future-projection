@@ -17,7 +17,15 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest import mock
+
+# Capture before importing numerical libraries. Under spawn this module is
+# imported before the worker initializer and its threadpoolctl limits run.
+_IMPORT_THREAD_ENV = {name: os.environ.get(name) for name in
+                      ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                       "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS", "BLIS_NUM_THREADS")}
 
 import numpy as np
 import xarray as xr
@@ -47,7 +55,8 @@ def barrier_worker(item):
             raise RuntimeError("second worker never reached the barrier")
         time.sleep(0.01)
     return {"value": item["value"], "pid": os.getpid(),
-            "threads": [entry["num_threads"] for entry in threadpool_info()]}
+            "threads": [entry["num_threads"] for entry in threadpool_info()],
+            "import_thread_environment": _IMPORT_THREAD_ENV}
 
 
 def crash_worker(item):
@@ -55,6 +64,23 @@ def crash_worker(item):
 
 
 def echo_worker(item):
+    return item
+
+
+_STRAGGLER_EVENT = None
+
+
+def straggler_initializer(event):
+    global _STRAGGLER_EVENT
+    _STRAGGLER_EVENT = event
+
+
+def straggler_worker(item):
+    """Task zero cannot finish until a later, initially unassigned task runs."""
+    if item == 0 and not _STRAGGLER_EVENT.wait(timeout=30):
+        raise RuntimeError("later task was blocked behind the first straggler")
+    if item == 2:
+        _STRAGGLER_EVENT.set()
     return item
 
 
@@ -577,7 +603,10 @@ class ParallelTests(unittest.TestCase):
     def test_spawn_workers_are_concurrent_ordered_and_limit_native_threads(self):
         from cmipkit.parallel import ordered_process_map
         tasks = [{"root": str(self.root), "value": value} for value in (7, 2)]
-        results = list(ordered_process_map(barrier_worker, tasks, workers=2, worker_threads=1))
+        with mock.patch.dict(os.environ, {"OPENBLAS_NUM_THREADS": "7", "OMP_NUM_THREADS": "5"}):
+            before = {name: os.environ.get(name) for name in _IMPORT_THREAD_ENV}
+            results = list(ordered_process_map(barrier_worker, tasks, workers=2, worker_threads=1))
+            self.assertEqual(before, {name: os.environ.get(name) for name in _IMPORT_THREAD_ENV})
         self.assertEqual([result["index"] for result in results], [0, 1])
         self.assertEqual([result["value"]["value"] for result in results], [7, 2])
         self.assertEqual(len({result["pid"] for result in results}), 2)
@@ -585,6 +614,96 @@ class ParallelTests(unittest.TestCase):
         for result in results:
             self.assertEqual(result["pid"], result["value"]["pid"])
             self.assertTrue(all(threads <= 1 for threads in result["value"]["threads"]))
+            self.assertEqual(set(result["value"]["import_thread_environment"].values()), {"1"})
+
+    def test_platform_cap_preserves_linux_160_and_limits_actual_spawn(self):
+        from cmipkit import parallel
+        # Test the real platform decision without changing the process-wide
+        # os.name (which also changes pathlib behavior in unrelated libraries).
+        with mock.patch.object(parallel, "os", SimpleNamespace(name="nt")):
+            self.assertEqual(parallel.platform_worker_limit(), 63)
+            self.assertEqual(parallel.effective_worker_count(160, 200), 63)
+            self.assertEqual(parallel.effective_worker_count(160, 2), 2)
+        with mock.patch.object(parallel, "os", SimpleNamespace(name="posix")):
+            self.assertIsNone(parallel.platform_worker_limit())
+            self.assertEqual(parallel.effective_worker_count(160, 200), 160)
+        # A lower injected ceiling exercises the actual shared spawn path
+        # without creating 63 children just to check a portability limit.
+        tasks = [{"root": str(self.root), "value": value} for value in (7, 2, 9)]
+        with mock.patch.object(parallel, "platform_worker_limit", return_value=2):
+            results = list(parallel.ordered_process_map(barrier_worker, tasks, workers=160))
+        self.assertEqual([row["value"]["value"] for row in results], [7, 2, 9])
+        self.assertEqual(len({row["pid"] for row in results}), 2)
+
+    def test_platform_cap_is_consistent_in_cli_and_pipeline_provenance(self):
+        from cmipkit import parallel
+        from cmipkit.cli import _validation_result
+        config = self.series_config()
+        config["runtime"]["workers"] = 160
+        cfg_path = self.write_config(config, "platform_cap_preview")
+        args = SimpleNamespace(config=str(cfg_path), command="run", stages="correct",
+                               workers=None, worker_threads=None, check_data=False)
+        serial = self.run_pipeline(config, "platform_cap_serial", 1, stages=("correct",))
+        with mock.patch.object(parallel, "platform_worker_limit", return_value=2):
+            _, preview = _validation_result(args, check_inputs=True)
+            self.assertTrue(preview["ok"], preview["errors"])
+            self.assertEqual(preview["parallel"]["requested_workers"], 160)
+            self.assertEqual(preview["parallel"]["effective_workers"], 2)
+            self.assertEqual(preview["parallel"]["platform_worker_limit"], 2)
+            self.assertTrue(any("Windows process-wait limit" in item for item in preview["warnings"]))
+            capped = self.run_pipeline(config, "platform_cap_parallel", 160, stages=("correct",))
+        manifest = self.assert_parallel_stage(capped, "correct", 160, 2)
+        self.assertEqual(manifest["parallel"]["platform_worker_limit"], 2)
+        self.assertEqual(manifest["parallel"]["stages"]["correct"]["platform_worker_limit"], 2)
+        self.assert_nested_close(serial.series, capped.series)
+        self.assert_nested_close(serial.params, capped.params)
+
+    def test_unordered_refills_before_yield_without_first_task_barrier(self):
+        import multiprocessing as mp
+        from cmipkit.parallel import unordered_process_map
+        release = mp.get_context("spawn").Event()
+        stream = unordered_process_map(straggler_worker, [0, 1, 2], workers=2,
+                                       initializer=straggler_initializer, initargs=(release,))
+        try:
+            first = next(stream)
+            self.assertEqual(first["index"], 1)
+            self.assertEqual(first["value"], 1)
+            # The generator is deliberately paused at its yield. Task 2 must
+            # already have been submitted, allowing it to release task 0.
+            # This checks causal progress rather than an elapsed-time speedup.
+            self.assertTrue(release.wait(timeout=30), "idle worker was not refilled before yield")
+            results = [first] + list(stream)
+            self.assertEqual(sorted(record["index"] for record in results), [0, 1, 2])
+            self.assertTrue(all(record["value"] == record["index"] for record in results))
+            self.assertEqual(len({record["pid"] for record in results}), 2)
+        finally:
+            stream.close()
+
+    def test_unordered_close_reaps_a_waiting_worker(self):
+        import multiprocessing as mp
+        from cmipkit.parallel import unordered_process_map
+        before = {process.pid for process in mp.active_children()}
+        release = mp.get_context("spawn").Event()
+        stream = unordered_process_map(straggler_worker, [1, 0], workers=2,
+                                       initializer=straggler_initializer, initargs=(release,))
+        try:
+            first = next(stream)
+            self.assertEqual(first["value"], 1)
+            children = {process.pid for process in mp.active_children()} - before
+            self.assertEqual(len(children), 2)
+        finally:
+            stream.close()
+        self.assertFalse(({process.pid for process in mp.active_children()} - before))
+
+    def test_unordered_worker_crash_and_initializer_failure_cleanup(self):
+        import multiprocessing as mp
+        from cmipkit.parallel import RemoteWorkerError, unordered_process_map
+        before = {process.pid for process in mp.active_children()}
+        for function, initializer in ((crash_worker, None), (echo_worker, fail_initializer)):
+            with self.subTest(function=function.__name__):
+                with self.assertRaises(RemoteWorkerError):
+                    list(unordered_process_map(function, [1, 2], workers=2, initializer=initializer))
+                self.assertFalse(({process.pid for process in mp.active_children()} - before))
 
     def _helper_script(self, body):
         script = self.root / "helper.py"

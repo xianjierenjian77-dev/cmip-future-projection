@@ -8,9 +8,11 @@ values, event dates, or event magnitudes, and never fabricates event records.
 from __future__ import annotations
 
 import csv
+import math
 import os
 import tempfile
-from typing import Dict, Iterable, List, Optional, Sequence
+from numbers import Integral
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
 
@@ -158,6 +160,144 @@ def seasonal_counts(
     return output
 
 
+def _bootstrap_integer(value, name: str, minimum: int) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return int(value)
+
+
+def _season_arrays(rows: Sequence[Dict], label: str):
+    """Validate and sort count/exposure pairs without treating missing as zero."""
+    eligible = []
+    seen = set()
+    for row in rows:
+        year = row.get("season_year")
+        if isinstance(year, (bool, np.bool_)) or not isinstance(year, Integral):
+            raise ValueError(f"{label} bootstrap rows require integer season_year labels")
+        year = int(year)
+        if year in seen:
+            raise ValueError(f"{label} bootstrap rows have duplicate season_year {year}")
+        seen.add(year)
+        count = row.get("event_count")
+        if count is None:
+            continue
+        if isinstance(count, (bool, np.bool_)):
+            raise ValueError(f"{label} event_count must be a non-negative integer or None")
+        try:
+            count = float(count)
+            exposure = float(row.get("exposure_fraction", 0.0))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{label} counts and exposures must be numeric") from exc
+        if not math.isfinite(count) or count < 0 or not count.is_integer():
+            raise ValueError(f"{label} event_count must be a non-negative integer or None")
+        if not math.isfinite(exposure) or not 0 <= exposure <= 1:
+            raise ValueError(f"{label} exposure_fraction must be finite and in [0, 1]")
+        if exposure == 0:
+            if count > 0:
+                raise ValueError(f"{label} positive event_count requires positive exposure")
+            continue
+        eligible.append((year, count, exposure))
+    eligible.sort(key=lambda row: row[0])
+    return (np.asarray([row[0] for row in eligible], dtype=np.int64),
+            np.asarray([row[1] for row in eligible], dtype=float),
+            np.asarray([row[2] for row in eligible], dtype=float))
+
+
+def _resample_season_indices(rng, n: int, size: int, block_length: int):
+    """Draw circular moving blocks, then trim to exactly n sampled seasons."""
+    if block_length == 1:
+        return rng.integers(n, size=(size, n))
+    blocks = (n + block_length - 1) // block_length
+    starts = rng.integers(n, size=(size, blocks))
+    indices = (starts[:, :, None] + np.arange(block_length)) % n
+    return indices.reshape(size, -1)[:, :n]
+
+
+def _empirical_quantile(values: np.ndarray, probability: float) -> float:
+    """Inverse empirical CDF; no interpolation between finite values and +inf."""
+    rank = probability * values.size
+    nearest = round(rank)
+    # e.g. (1 - .95) / 2 * 2000 is 50.00000000000004, not a genuine
+    # request for the 51st order statistic. Correct only roundoff-sized gaps.
+    if abs(rank - nearest) <= 8 * np.finfo(float).eps * max(1.0, abs(rank)):
+        rank = float(nearest)
+    index = max(0, min(values.size - 1, math.ceil(rank) - 1))
+    return float(np.partition(values, index)[index])
+
+
+def _season_bootstrap_interval(
+    observed, modeled, *, confidence: float, samples: int, block_length: int,
+    seed: int, resampling: str, min_seasons: int,
+) -> Dict[str, Any]:
+    obs_year, obs_count, obs_exposure = observed
+    mod_year, mod_count, mod_exposure = modeled
+    n_obs, n_mod = obs_year.size, mod_year.size
+    for label, years in (("observed", obs_year), ("model", mod_year)):
+        if years.size < min_seasons:
+            raise ValueError(f"{label} bootstrap has {years.size} eligible seasons; min_seasons={min_seasons}")
+        if block_length > 1:
+            if block_length > years.size // 2:
+                raise ValueError(f"{label} bootstrap block_length must allow at least two blocks (<= n_seasons // 2)")
+            if np.any(np.diff(years) != 1):
+                raise ValueError(f"{label} multi-season bootstrap requires consecutive eligible season_year labels")
+    if resampling == "paired" and not np.array_equal(obs_year, mod_year):
+        raise ValueError("paired bootstrap requires identical eligible season_year labels; no implicit intersection")
+
+    # Separate local streams keep numerator and denominator independent and do
+    # not consume NumPy's process-global RNG. Paired mode reuses row indices.
+    obs_stream, mod_stream = np.random.SeedSequence(seed).spawn(2)
+    obs_rng, mod_rng = np.random.default_rng(obs_stream), np.random.default_rng(mod_stream)
+    lower = np.empty(samples, dtype=float)
+    upper = np.empty(samples, dtype=float)
+    zero_model = both_zero = 0
+    batch_size = max(1, min(256, 1000000 // (max(n_obs, n_mod) + block_length)))
+    for first in range(0, samples, batch_size):
+        last = min(samples, first + batch_size)
+        oi = _resample_season_indices(obs_rng, n_obs, last - first, block_length)
+        mi = oi if resampling == "paired" else _resample_season_indices(
+            mod_rng, n_mod, last - first, block_length)
+        on, oe = obs_count[oi].sum(axis=1), obs_exposure[oi].sum(axis=1)
+        mn, me = mod_count[mi].sum(axis=1), mod_exposure[mi].sum(axis=1)
+        # Preserve zero denominators. No pseudocount, discard, redraw or
+        # min_events filter is applied to a bootstrap replicate.
+        ratios = np.full(last - first, np.inf)
+        np.divide(on * me, mn * oe, out=ratios, where=mn > 0)
+        lower[first:last] = ratios
+        upper[first:last] = ratios
+        indeterminate = (mn == 0) & (on == 0)
+        lower[first:last][indeterminate] = 0.0
+        zero_model += int(np.count_nonzero(mn == 0))
+        both_zero += int(np.count_nonzero(indeterminate))
+
+    alpha = 1.0 - confidence
+    ci_low = _empirical_quantile(lower, alpha / 2)
+    ci_high = _empirical_quantile(upper, 1.0 - alpha / 2)
+    diagnostics = []
+    if min(n_obs, n_mod) < 20:
+        diagnostics.append("few_seasons")
+    if min(n_obs, n_mod) // block_length < 10:
+        diagnostics.append("few_blocks")
+    if zero_model:
+        diagnostics.append("zero_model_resamples")
+    if both_zero:
+        diagnostics.append("both_zero_resamples")
+    status = "ok"
+    if not math.isfinite(ci_low) or not math.isfinite(ci_high):
+        status = "unbounded"
+    elif math.isclose(ci_low, ci_high, rel_tol=1e-12, abs_tol=0.0):
+        status = "degenerate"
+        diagnostics.append("zero_width_interval")
+    return {
+        "factor_ci_low": ci_low, "factor_ci_high": ci_high,
+        "ci_status": status, "ci_diagnostics": diagnostics,
+        "bootstrap_samples": samples, "bootstrap_seed": seed,
+        "bootstrap_block_length": block_length, "bootstrap_resampling": resampling,
+        "bootstrap_min_seasons": min_seasons,
+        "bootstrap_observed_seasons": int(n_obs), "bootstrap_model_seasons": int(n_mod),
+        "bootstrap_zero_model_replicates": zero_model, "bootstrap_both_zero_replicates": both_zero,
+    }
+
+
 def fit_rate_ratio(
     observed_rows: Sequence[Dict],
     model_rows: Sequence[Dict],
@@ -165,14 +305,38 @@ def fit_rate_ratio(
     min_events: int = 5,
     max_factor: Optional[float] = None,
     confidence: float = 0.95,
-) -> Dict[str, float]:
-    """Estimate observed/model event-rate ratio with a conditional Poisson CI."""
+    ci_method: str = "conditional_poisson",
+    bootstrap_samples: int = 2000,
+    block_length: int = 1,
+    bootstrap_seed: int = 0,
+    resampling: str = "independent",
+    min_seasons: int = 5,
+) -> Dict[str, Any]:
+    """Estimate a rate ratio with an optional season-year block bootstrap CI.
+
+    The default retains the v1.3.1 exact conditional Poisson interval. Bootstrap
+    draws count/exposure pairs and conditions on the already chosen threshold
+    and detected catalogue. L=1 resamples seasons; L>1 uses circular moving
+    blocks of consecutive years. It assumes a stationary seasonal process.
+    """
     if isinstance(min_events, bool) or int(min_events) != min_events or int(min_events) < 1:
         raise ValueError("min_events must be a positive integer")
-    if not 0 < float(confidence) < 1:
+    if isinstance(confidence, (bool, np.bool_)) or not 0 < float(confidence) < 1:
         raise ValueError("confidence must be in (0, 1)")
     if max_factor is not None and (not np.isfinite(max_factor) or float(max_factor) <= 0):
         raise ValueError("max_factor must be positive and finite or null")
+
+    if ci_method not in ("conditional_poisson", "season_block_bootstrap"):
+        raise ValueError("ci_method must be conditional_poisson or season_block_bootstrap")
+    if ci_method == "season_block_bootstrap":
+        bootstrap_samples = _bootstrap_integer(bootstrap_samples, "bootstrap_samples", 200)
+        block_length = _bootstrap_integer(block_length, "block_length", 1)
+        bootstrap_seed = _bootstrap_integer(bootstrap_seed, "bootstrap_seed", 0)
+        min_seasons = _bootstrap_integer(min_seasons, "min_seasons", 2)
+        if resampling not in ("independent", "paired"):
+            raise ValueError("resampling must be independent or paired")
+        observed = _season_arrays(observed_rows, "observed")
+        modeled = _season_arrays(model_rows, "model")
 
     def totals(rows):
         valid = [row for row in rows
@@ -181,8 +345,12 @@ def fit_rate_ratio(
         exposure = float(sum(float(row["exposure_fraction"]) for row in valid))
         return count, exposure
 
-    obs_count, obs_exposure = totals(observed_rows)
-    mod_count, mod_exposure = totals(model_rows)
+    if ci_method == "season_block_bootstrap":
+        obs_count, obs_exposure = int(observed[1].sum()), float(observed[2].sum())
+        mod_count, mod_exposure = int(modeled[1].sum()), float(modeled[2].sum())
+    else:
+        obs_count, obs_exposure = totals(observed_rows)
+        mod_count, mod_exposure = totals(model_rows)
     if obs_count < int(min_events):
         raise ValueError(f"observed baseline has {obs_count} eligible events; min_events={min_events}")
     if mod_count < int(min_events):
@@ -195,15 +363,36 @@ def fit_rate_ratio(
         raise ValueError("model historical event rate is zero; a rate ratio is undefined")
     raw_factor = obs_rate / mod_rate
 
-    # Conditional on the total Poisson count, the observed count is binomial.
-    # The beta interval is an exact conditional interval for the rate ratio.
-    from scipy.stats import beta
-    alpha = 1.0 - float(confidence)
-    p_low = float(beta.ppf(alpha / 2.0, obs_count, mod_count + 1))
-    p_high = float(beta.ppf(1.0 - alpha / 2.0, obs_count + 1, mod_count))
-    exposure_scale = mod_exposure / obs_exposure
-    ci_low = (p_low / (1.0 - p_low)) * exposure_scale
-    ci_high = (p_high / (1.0 - p_high)) * exposure_scale
+    interval = {
+        "ci_status": "ok", "ci_diagnostics": [],
+        "bootstrap_samples": 0, "bootstrap_seed": None, "bootstrap_block_length": None,
+        "bootstrap_resampling": None, "bootstrap_min_seasons": None,
+        "bootstrap_observed_seasons": None, "bootstrap_model_seasons": None,
+        "bootstrap_zero_model_replicates": 0, "bootstrap_both_zero_replicates": 0,
+    }
+    if ci_method == "conditional_poisson":
+        # Preserve the original arithmetic and beta-quantile convention.
+        from scipy.stats import beta
+        alpha = 1.0 - float(confidence)
+        p_low = float(beta.ppf(alpha / 2.0, obs_count, mod_count + 1))
+        p_high = float(beta.ppf(1.0 - alpha / 2.0, obs_count + 1, mod_count))
+        exposure_scale = mod_exposure / obs_exposure
+        ci_low = (p_low / (1.0 - p_low)) * exposure_scale
+        ci_high = ((p_high / (1.0 - p_high)) * exposure_scale
+                   if p_high < 1.0 else math.inf)
+    else:
+        interval = _season_bootstrap_interval(
+            observed, modeled, confidence=float(confidence), samples=bootstrap_samples,
+            block_length=block_length, seed=bootstrap_seed, resampling=resampling,
+            min_seasons=min_seasons,
+        )
+        ci_low, ci_high = interval.pop("factor_ci_low"), interval.pop("factor_ci_high")
+    low_unbounded, high_unbounded = not math.isfinite(ci_low), not math.isfinite(ci_high)
+    if low_unbounded or high_unbounded:
+        interval["ci_status"] = "unbounded"
+    # JSON null plus explicit flags is portable; JSON Infinity/NaN is not.
+    ci_low = None if low_unbounded else float(ci_low)
+    ci_high = None if high_unbounded else float(ci_high)
     applied = min(raw_factor, float(max_factor)) if max_factor is not None else raw_factor
     return {
         "observed_event_count": obs_count,
@@ -214,10 +403,14 @@ def fit_rate_ratio(
         "model_rate_per_season": mod_rate,
         "factor_unbounded": float(raw_factor),
         "factor_applied": float(applied),
-        "factor_ci95_low": float(ci_low),
-        "factor_ci95_high": float(ci_high),
+        "factor_ci95_low": ci_low,
+        "factor_ci95_high": ci_high,
         "confidence_level": float(confidence),
         "factor_capped": bool(applied < raw_factor),
+        "factor_ci_low": ci_low, "factor_ci_high": ci_high,
+        "factor_ci_low_unbounded": low_unbounded, "factor_ci_high_unbounded": high_unbounded,
+        "ci_method": ci_method, "ci_scope": "fixed_threshold_rate_ratio",
+        **interval,
     }
 
 

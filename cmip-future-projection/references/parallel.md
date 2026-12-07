@@ -1,4 +1,32 @@
-# Multi-core model processing
+# Multi-core model and daily-grid processing
+
+## Daily grid workflow in v1.4
+
+For full-domain **daily per-cell correction**, use `daily_grid.enabled: true`
+and the `daily-grid` template. Its execution unit is `(model, spatial tile)`;
+one model can therefore use many processes. It retains the full temporal window
+for each cell, uses a flat process pool, and limits concurrent reads/writes with
+`daily_grid.io_workers`. Workers write separate checkpoints. A single coordinator
+streams those tiles into final NetCDF files; no shared writable HDF5 handle is
+sent to workers. Read [daily-grid.md](daily-grid.md) for the data contract,
+memory formula, resume verification, numerical limits and a 160-core example.
+
+`runtime.workers: 160` is an upper limit. Set an explicit
+`daily_grid.memory_budget_mb` based on allocated RAM and inspect
+`run --dry-run` before execution. The planner caps workers by task count and its
+conservative memory estimate. This estimate is not an operating-system memory
+reservation. Keep `worker_threads: 1` and measure storage throughput before
+increasing `io_workers`. The CPU count does not determine disk throughput or
+available RAM. The daily-grid route supports local CPU processes on one machine.
+
+Both process workflows set numerical thread environment variables **before**
+spawning, then apply `threadpoolctl` inside children. This also limits native
+pools initialized when a worker module is imported, before its initializer.
+The parent's original environment is restored after each process starts.
+
+The remaining sections describe the existing annual/seasonal and regional
+daily workflows. Their model-count cap and in-memory stage dependencies do not
+apply to the separate `daily_grid -> report` workflow.
 
 Contents: 1. Execution scope; 2. Configure a run; 3. Size resources;
 4. Verify results and timing; 5. Diagnose failures; 6. Use the Python API.
@@ -40,6 +68,12 @@ Both options require positive integers; `0`, negative values, booleans and
 fractional numbers are invalid. `workers` defaults to `1`, retaining serial
 execution. Model worker processes are capped at the number of selected models.
 One selected model runs serially even if a larger worker count was requested.
+On Windows, the scheduler additionally caps simultaneous workers at 63 because
+Python 3.11/3.12's process-pipe wait reserves one of the 64 Windows handles for
+interrupts. Linux and macOS do not receive this cap; a 160-worker Linux request
+remains supported subject to the task and memory plan. The requested count is
+retained, and previews/manifests record `platform_worker_limit` and the effective
+count. A reduction caused by this limit is reported explicitly.
 The coordinating process and any Python resource-tracker process are additional
 OS processes; `workers` is not a limit on the total number shown by a system monitor.
 
@@ -97,6 +131,7 @@ Use the `parallel` object in `manifest.json` to inspect the execution records:
 | Field below `parallel` | Interpretation |
 |---|---|
 | `requested_workers`, `worker_threads` | Requested process count and per-child numerical thread limit. |
+| `platform_worker_limit` | Windows process-wait cap (63); null on platforms without this cap. |
 | `start_method` | The configured parallel strategy, `spawn`; this alone does not prove that children ran. |
 | `stages.correct` / `stages.daily` | Execution details for each model stage actually entered. |
 | `stages.<stage>.effective_workers` | Model execution concurrency; one uses the coordinating process. |
@@ -140,6 +175,12 @@ Keep the manifest and logs, fix the cause and rerun using the documented stage
 and cache behavior. This is not an arbitrary artifact-resume system.
 
 ## 6. Use the Python API
+
+The platform cap also applies to direct calls to `ordered_process_map` and
+`unordered_process_map`. Their shared implementation waits on one pipe per
+worker; the Windows limit follows the supported
+[CPython 3.12 wait implementation](https://github.com/python/cpython/blob/3.12/Lib/multiprocessing/connection.py)
+and its [handle check](https://github.com/python/cpython/blob/3.12/Modules/_winapi.c).
 
 Use an importable script and protect process creation with the main guard on
 Linux, macOS and Windows:

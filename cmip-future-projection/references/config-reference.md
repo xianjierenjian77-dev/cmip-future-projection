@@ -25,7 +25,7 @@ python /path/to/skill/scripts/run.py run myrun/config.yaml --dry-run
 python /path/to/skill/scripts/run.py run myrun/config.yaml
 ~~~
 
-Template choices: `grid`, `series`, `precip`, `regional-extremes`, `daily`, `events`.
+Template choices: `grid`, `series`, `precip`, `regional-extremes`, `daily`, `events`, `daily-grid`.
 `validate` checks the configuration; `--check-inputs` additionally checks discovery
 and every selected file's header/time axis. `--check-data` includes those checks
 and scans selected raw values in chunks. Both `validate` and `run` accept
@@ -124,7 +124,7 @@ Historical/scenario members are kept consistent. Constrain globs to one data ver
 concatenate replicas. Standard series layout is `<series_dir>/<model>/<experiment>.csv`
 or the corresponding NPZ; flat `<model>_<experiment>` files are also recognized.
 
-## 4. Grid and periods
+## 4. Grid, spatial coverage and periods
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -140,6 +140,29 @@ or the corresponding NPZ; flat `<model>_<experiment>` files are also recognized.
 Do not fabricate observations or silently bridge 2015–2025 if the requested
 projection begins in 2026. Historical and scenario experiments have distinct
 coverage. Read the actual years used, especially after completeness filtering.
+
+### Spatial coverage preflight (v1.3.2)
+
+Before loading large arrays, preflight compares the requested `index.region` with
+all selected `data.reference.bbox` and `data.models.bbox` values and with the
+configured target `grid.lat`/`grid.lon` axes. The source bbox and target grid are
+expected to cover the requested region. A region with no overlap is always an
+error. A region that intersects but is not fully covered is a partial-coverage
+finding: `quality.coverage: warn` records a warning and proceeds on the available
+intersection, while `quality.coverage: error` stops the run.
+
+Longitude comparisons use the target convention indicated by `grid.lon_360`:
+
+- `true`: normalize to `0--360`;
+- `false`: normalize to `-180--180`.
+
+Equivalent coordinates such as `-100` and `260` therefore compare equal. Bounds
+that cross the date line are interpreted as circular intervals; for example, a
+region from `170` eastward to `-170` is not treated as an inverted empty interval.
+Use a consistent convention in new configurations and state explicitly when a
+region is intended to cross the date line. The check validates geometric
+coverage only; it does not perform conservative remapping, fill missing cells or
+apply topographic downscaling.
 
 `periods.validation` selects the annual diagnostic sample; it does not change the
 calibration period, fetch more observations, or automatically make diagnostics
@@ -168,6 +191,13 @@ merely because this window was supplied.
 Series mode requires its annual index to be preprocessed upstream; do not combine
 it with `index.anomaly`, `standardize` or `detrend` and assume those are applied.
 Use `methods.md` to choose the operator order and projection normalization.
+
+`index.region` is checked against every selected source bbox and the target grid
+before the index is computed. A non-overlapping region is a configuration error;
+partial overlap is governed by `quality.coverage`. Do not use a numerically
+equivalent longitude in the wrong convention without allowing the preflight
+normalization to compare it, and do not replace a dateline-crossing interval by a
+non-wrapping rectangle merely to suppress a warning.
 
 ## 6. Correction
 
@@ -264,6 +294,13 @@ fit, a multivariate compound-event detector, or a correction to the daily field.
 | min_events | 5 | Minimum eligible events in both the observed baseline and each model baseline. No pseudocount/smoothing is silently applied. |
 | correction.method | rate_ratio | Currently the only supported method: observed/model historical event-rate ratio. |
 | correction.max_factor | null | Optional positive upper cap on the applied ratio; the uncapped factor and its interval are also reported. |
+| correction.confidence | 0.95 | Two-sided confidence level, strictly between 0 and 1. |
+| correction.ci_method | conditional_poisson | conditional_poisson or season_block_bootstrap; changing this does not change the point estimate. |
+| correction.bootstrap.n_resamples | 2000 | Bootstrap replicates; integer >= 200. Increase for endpoint Monte Carlo precision, not to create more independent years. |
+| correction.bootstrap.block_length | 1 | Number of consecutive season-years in each circular block; 1 independently resamples whole seasons. For lengths > 1, each eligible record must be consecutive and length <= floor(n_seasons/2). |
+| correction.bootstrap.seed | 0 | Non-negative integer. A stable model-specific seed is derived for pipeline execution and recorded in outputs. |
+| correction.bootstrap.resampling | independent | independent for free-running model/observation samples; paired only for genuinely paired experiments with identical eligible season-year labels. |
+| correction.bootstrap.min_seasons | 5 | Integer >= 2; require this many eligible seasons in each series. This is an execution guard, not a guarantee of accurate coverage. |
 
 The rate is events divided by exposure in full-season equivalents. For model m:
 
@@ -276,9 +313,25 @@ N_expected is a frequency-adjusted expected count per full season and can be
 fractional. It is not a fabricated integer event count. Daily values, event
 dates and event magnitudes are unchanged. The event catalogue contains only
 detected raw episodes. frequency_factors.csv reports model-specific historical
-rates and a 95% conditional Poisson rate-ratio interval. That interval assumes
-independent events; overdispersion, serial dependence and nonstationarity need
-additional assessment.
+rates, the selected interval, method, confidence and diagnostics. The default
+is the original 95% conditional Poisson rate-ratio interval. The optional
+season bootstrap uses count/exposure pairs, keeping missing seasons distinct
+from genuine zero-event seasons. Multi-year blocks require consecutive eligible
+years. No fallback to a different method is performed on unsupported input.
+
+Use `factor_ci_low/high` with `confidence_level` for new readers. The historical
+`factor_ci95_low/high` columns remain aliases at the *requested* confidence
+level for compatibility. Infinite endpoints are null in JSON and blank in CSV,
+with explicit `factor_ci_low_unbounded/high_unbounded` flags. A null must not be
+interpreted without its flag. Check `ci_status`, `ci_diagnostics`, the number
+of eligible seasons and zero-count bootstrap replicates before interpretation.
+
+Both methods hold the event threshold and detected catalogue fixed. A
+reference-quantile threshold's estimation uncertainty is not propagated; these
+are intervals for the uncapped historical ratio, not future prediction bands.
+See [event-frequency.md](event-frequency.md) for assumptions and the zero/zero
+replicate policy, and [event-ci-validation.md](event-ci-validation.md) for the
+Monte Carlo results and reproduction commands.
 
 This first adapter requires gridded daily reference/model input, bounding boxes,
 member_combine: first, and one regional daily index. It supports threshold
@@ -363,3 +416,68 @@ Setting a missingness or value limit forces a full scan in production, even with
 No universal physical range is inferred. The checker does not overwrite inputs,
 fill missing observations, or clip values. See [quality-control.md](quality-control.md)
 for coverage rules, static-mask interpretation, examples and report scope.
+
+## 14. Full-domain daily grid correction (v1.4)
+
+Set `daily_grid.enabled: true` for a dedicated `daily_grid -> report` workflow.
+This preserves `(time, latitude, longitude)` and corrects each cell independently;
+`index.region` and source bounding boxes are optional. With no target axes the
+reference grid defines the output domain. An explicit bbox selects a subset.
+This workflow accepts rectilinear NetCDF input. It does not perform the existing
+annual/seasonal preparation or regional daily/extreme/event stages; use separate
+runs for those products. See [daily-grid.md](daily-grid.md) for methods and the
+execution architecture.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `daily_grid.enabled` | `false` | Opt into the daily grid workflow; old configurations retain their route. |
+| `daily_grid.months` | `ANN` | Daily months to retain; cross-year seasons use the ending season year. |
+| `daily_grid.grouping` | `month` | `month` fits one transfer function per calendar month; `all` pools selected days. |
+| `daily_grid.tile_shape` | `[16, 16]` | Maximum target latitude/longitude cells per spatial task. |
+| `daily_grid.time_chunk` | `366` | Maximum time steps in a raw read/final assembly batch; never a QDM statistical window. |
+| `daily_grid.memory_budget_mb` | `8192` | Positive integer total planning budget in MiB; limits the active process count. |
+| `daily_grid.io_workers` | `8` | Maximum simultaneous worker I/O sections, independently of compute process count. |
+| `daily_grid.resume` | `true` | Reuse only complete tile receipts with matching fingerprints and artifact SHA256. |
+| `daily_grid.output_dtype` | `float32` | `float32` or `float64` for corrected fields; parameter tables remain double precision. |
+| `daily_grid.compression` | `4` | NetCDF zlib level 0–9; 0 disables compression. |
+| `daily_grid.min_samples` | `30` | Minimum finite calibration samples per source, cell and group; integer at least 5. |
+| `daily_grid.min_valid_fraction` | `0.8` | Finite samples / expected calendar days for each calibration group; 0–1. Missing timestamps count against coverage. |
+
+The workflow uses `correction.method`, `params_period` (or
+`periods.reference_climate`), `apply_to`, `multiplicative`, `n_quantiles`, and
+physical bounds from the existing correction section. Every configured
+historical/scenario output is written; categories outside `apply_to` retain
+transformed, regridded values. A declared `none` correction is a control and does
+not mask cells on calibration eligibility. Different observation/model calendars
+retain their own sample counts; daily dates are not paired for fitting.
+
+Use explicit `multiplicative: false` for additive temperature adjustment and
+`true` only for appropriate nonnegative ratio-scale variables. In this workflow
+`auto` resolves once from the variable label (precipitation/runoff-like labels
+select ratios), so tile contents cannot change the method. Negative input in a
+selected ratio adjustment is an error. Wet-day occurrence adjustment is not
+added by this release, and undefined multiplicative QDM cells remain invalid.
+
+`runtime.workers` caps **model × tile** tasks, including when only one model is
+selected. `worker_threads` limits native numerical threads in each process.
+`runtime.max_input_values` applies to a single full-window tile and raw read,
+not the entire domain. No nested model pool multiplies these settings.
+`quality.coverage` controls missing requested dates and target centers outside
+interpolation support. Grid-cell NaNs remain NaNs and appear in parameter
+validity/coverage diagnostics. `runtime.strict: false` does not silently skip
+failed tiles; a partial-domain correction is not published as a complete run.
+
+`validate --check-inputs` and `run --dry-run` show the tile count, full task count,
+worker memory estimate, effective workers and uncompressed disk estimate without
+creating analysis outputs. A single controller locks its output directory.
+Worker/thread counts and `time_chunk`, `memory_budget_mb`, `io_workers`, `resume`
+can change for a restart. Changes to scientific settings or tile/output layout
+require a new output directory or explicit `--overwrite` through the pipeline.
+Modified input file size/mtime or implementation code invalidate checkpoints;
+raw archive content hashes are not calculated automatically.
+
+Final corrected NetCDFs, parameter NetCDFs, the plan, verified checkpoint
+receipts, compact manifest, timing JSONL and per-tile diagnostic JSONL are under
+`daily_grid/`. Checkpoint tiles are retained for restart and use additional disk
+space. Full checksum verification on resume also reads checkpoint/final bytes;
+include that I/O cost when sizing large production jobs.

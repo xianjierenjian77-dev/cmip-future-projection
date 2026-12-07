@@ -42,6 +42,7 @@ jobs:
           python cmip-future-projection/tests/test_raw_io.py
           python cmip-future-projection/tests/test_quality.py
           python cmip-future-projection/tests/test_quality_workflow.py
+          python cmip-future-projection/tests/test_spatial_preflight.py
       - name: Check statistical contracts
         run: python cmip-future-projection/tests/test_statistical_contracts.py
       - name: Check workflow contracts
@@ -50,8 +51,18 @@ jobs:
         run: python cmip-future-projection/tests/test_parallel.py
       - name: Check daily extremes
         run: python cmip-future-projection/tests/test_daily.py
+      - name: Check bounded daily full-grid correction
+        run: |
+          python cmip-future-projection/tests/test_grid_daily_io.py
+          python cmip-future-projection/tests/test_grid_daily.py
+          python cmip-future-projection/tests/test_daily_grid_integration.py
       - name: Check generic event frequency correction
         run: python cmip-future-projection/tests/test_events.py
+      - name: Check season-year confidence intervals
+        run: |
+          python cmip-future-projection/tests/test_event_ci.py
+          python cmip-future-projection/tests/test_event_ci_pipeline.py
+          python cmip-future-projection/tests/test_event_ci_simulation.py
       - name: Run synthetic end-to-end example
         run: python cmip-future-projection/scripts/run.py selftest
 
@@ -75,3 +86,10 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Check spawn execution and matching results
         run: python cmip-future-projection/tests/test_parallel.py
+      - name: Check event confidence interval spawn equivalence
+        run: python cmip-future-projection/tests/test_event_ci_pipeline.py
+      - name: Check daily grid spawn, calendars and restart
+        run: |
+          python cmip-future-projection/tests/test_grid_daily_io.py
+          python cmip-future-projection/tests/test_grid_daily.py
+          python cmip-future-projection/tests/test_daily_grid_integration.py
